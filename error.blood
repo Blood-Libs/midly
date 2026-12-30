@@ -1,0 +1,77 @@
+/// Error types for pure Blood Standard MIDI File (SMF 0/1/2), RIFF/RMID,
+/// Live MIDI 1.0 wire/stream parsing, encoding, and timing operations.
+namespace midly
+
+/// Errors returned while validating, parsing, or encoding MIDI data.
+@derive(Copy, Eq, Hash, Show)
+pub enum MidiError {
+    /// Input byte slice is empty.
+    Empty,
+    /// Input does not begin with a valid SMF (`MThd`) or RIFF/RMID (`RIFF`) signature.
+    NotMidi,
+    /// Malformed RIFF/RMID container or missing `data` chunk at byte `at`.
+    InvalidRiff { pub at: u64 },
+    /// Input ended unexpectedly while reading a header, chunk, VLQ, or event at byte `at`.
+    UnexpectedEof { pub at: u64 },
+    /// Invalid or truncated chunk header at byte `at`.
+    InvalidChunkHeader { pub at: u64 },
+    /// Encountered a duplicate `MThd` header chunk in strict mode at byte `at`.
+    DuplicateHeader { pub at: u64 },
+    /// Header chunk payload length is invalid (`< 6`, or `!= 6` when malformed).
+    InvalidHeaderLength { pub length: u32 },
+    /// SMF format word is outside the standard `0..=2` range.
+    InvalidFormat { pub raw: u16 },
+    /// Header timing word has an unsupported SMPTE FPS or zero PPQN/subframe division.
+    InvalidTiming { pub raw: u16 },
+    /// Strict-mode track count mismatch against header declaration or SingleTrack constraint.
+    InvalidTrackCount { pub expected: u16, pub found: u64 },
+    /// Strict-mode track ended without a mandatory `MetaMessage.EndOfTrack` (`FF 2F 00`).
+    MissingEndOfTrack { pub track: u64 },
+    /// Variable Length Quantity (VLQ) exceeded 4 bytes or hit EOF at byte `at`.
+    InvalidVlq { pub at: u64 },
+    /// Restricted MIDI integer value (`u4`/`u7`/`u14`/`u15`/`u24`/`u28`) exceeded `max`.
+    ValueOutOfRange { pub max: u32, pub found: u32 },
+    /// Invalid, missing, or disallowed MIDI status byte `byte` at byte `at`.
+    InvalidStatus { pub byte: u8, pub at: u64 },
+    /// Expected a 7-bit data byte (`0x00..=0x7F`), found `byte` with MSB set at byte `at`.
+    InvalidDataByte { pub byte: u8, pub at: u64 },
+    /// Malformed meta-event of type `kind` at byte `at`.
+    InvalidMetaEvent { pub kind: u8, pub at: u64 },
+    /// Out-of-range SMPTE time fields at byte `at`.
+    InvalidSmpteTime { pub at: u64 },
+    /// Encoded track chunk exceeded the SMF 32-bit chunk length limit (`0xFFFFFFFF`).
+    TrackTooLarge { pub size: u64 },
+    /// Track count exceeded the SMF 16-bit header limit (`65535`).
+    TooManyTracks { pub count: u64 },
+    /// Variable-length slice exceeded the SMF 28-bit VLQ limit (`0x0FFFFFFF`).
+    SliceTooLarge { pub size: u64 },
+    /// Destination buffer did not have enough space for a zero-alloc write at byte `at`.
+    BufferTooSmall { pub at: u64, pub needed: u64 },
+}
+
+/// Format a `MidiError` as a human-readable diagnostic message.
+pub fn MidiError.format(e: MidiError) -> str {
+    match e {
+        .Empty => "MIDI input is empty",
+        .NotMidi => "not a Standard MIDI File (expected MThd or RIFF/RMID header)",
+        .InvalidRiff { at } => "invalid RIFF/RMID container at byte offset ${at}",
+        .UnexpectedEof { at } => "unexpected end of MIDI data at byte offset ${at}",
+        .InvalidChunkHeader { at } => "invalid SMF chunk header at byte offset ${at}",
+        .DuplicateHeader { at } => "duplicate MThd header chunk at byte offset ${at}",
+        .InvalidHeaderLength { length } => "invalid MThd header length ${length} (expected >= 6)",
+        .InvalidFormat { raw } => "invalid SMF format ${raw} (expected 0, 1, or 2)",
+        .InvalidTiming { raw } => "invalid SMF timing division 0x${raw}",
+        .InvalidTrackCount { expected, found } => "SMF track count mismatch: header declared ${expected}, found ${found}",
+        .MissingEndOfTrack { track } => "track ${track} is missing mandatory EndOfTrack meta-event",
+        .InvalidVlq { at } => "invalid variable-length quantity (VLQ) at byte offset ${at}",
+        .ValueOutOfRange { max, found } => "MIDI integer ${found} out of range (max ${max})",
+        .InvalidStatus { byte, at } => "invalid MIDI status byte ${byte} at byte offset ${at}",
+        .InvalidDataByte { byte, at } => "invalid MIDI data byte ${byte} (top bit set) at byte offset ${at}",
+        .InvalidMetaEvent { kind, at } => "malformed MIDI meta-event 0x${kind} at byte offset ${at}",
+        .InvalidSmpteTime { at } => "invalid SMPTE timecode values at byte offset ${at}",
+        .TrackTooLarge { size } => "encoded MIDI track chunk (${size} bytes) exceeds 32-bit SMF limit",
+        .TooManyTracks { count } => "MIDI file has ${count} tracks, exceeding 16-bit SMF limit (65535)",
+        .SliceTooLarge { size } => "varlen payload (${size} bytes) exceeds 28-bit SMF VLQ limit",
+        .BufferTooSmall { at, needed } => "output buffer too small at offset ${at} (need ${needed} bytes)",
+    }
+}

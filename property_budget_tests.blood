@@ -1,0 +1,471 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `peek_smf_header`, `validate_smf_header`,
+/// `read_vlq`, `read_vlq_lenient`, `write_vlq_to_slice`, `note_to_freq_hz`, and `pitch_bend_f64`,
+/// plus `std.Tape` property tests (VLQ bijection, SMF round-trip with & without Running Status,
+/// Live/Stream round-trip with interleaved System Realtime, TempoMap invariants, and trap-free raw byte fuzzing).
+namespace midly
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_header_and_vlq_happy() -> bool fails { MidiError } {
+    // 1. Raw MThd header (Metrical 480 PPQN)
+    let hdr_met: [u8; 14] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        0x00u8, 0x01u8, 0x00u8, 0x03u8, 0x01u8, 0xE0u8,
+    ]
+    let p1: PeekedHeader = peek_smf_header(hdr_met)?
+    let v1: bool = validate_smf_header(hdr_met)
+
+    // 2. Raw MThd header (SMPTE 29.97 fps x 100 subframes)
+    let hdr_smpte: [u8; 14] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0xE3u8, 0x64u8,
+    ]
+    let p2: PeekedHeader = peek_smf_header(hdr_smpte)?
+    let v2: bool = validate_smf_header(hdr_smpte)
+
+    // 3. RIFF/RMID container header
+    let hdr_rmid: [u8; 34] = [
+        0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x1Au8, 0x00u8, 0x00u8, 0x00u8,
+        0x52u8, 0x4Du8, 0x49u8, 0x44u8,
+        0x64u8, 0x61u8, 0x74u8, 0x61u8, 0x0Eu8, 0x00u8, 0x00u8, 0x00u8,
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x78u8,
+    ]
+    let p3: PeekedHeader = peek_smf_header(hdr_rmid)?
+    let v3: bool = validate_smf_header(hdr_rmid)
+
+    // 4. VLQ read/write across 1, 2, 3, and 4 byte encodings
+    let vlq_buf: [u8; 10] = [
+        0x7Fu8,
+        0x81u8, 0x00u8,
+        0xFFu8, 0xFFu8, 0x7Fu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8,
+    ]
+    let q1: VlqRead = read_vlq(vlq_buf, 0u64)?
+    let q2: VlqRead = read_vlq(vlq_buf, 1u64)?
+    let q3: VlqRead = read_vlq(vlq_buf, 3u64)?
+    let q4: VlqRead = read_vlq(vlq_buf, 6u64)?
+    let ql: VlqRead = read_vlq_lenient(vlq_buf, 6u64)?
+    let scratch: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let w4: u64 = write_vlq_to_slice(mut scratch, 0u64, u28.max_value())?
+
+    // 5. Musical math hot paths
+    let hz: f64 = note_to_freq_hz(u7.new(69u8))
+    let pb: f64 = pitch_bend_f64(PitchBend.mid_value())
+
+    v1 && v2 && v3
+        && p1.track_count == 3u16
+        && p2.header.timing == .Timecode(.Fps29, 100u8)
+        && p3.is_rmid
+        && q1.value.as_int() == 0x7Fu32
+        && q2.value.as_int() == 0x80u32
+        && q3.value.as_int() == 0x001F_FFFFu32
+        && q4.value.as_int() == 0x0FFF_FFFFu32
+        && ql.value == q4.value
+        && w4 == 4u64
+        && hz == 440.0
+        && pb == 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_header_and_vlq_error_paths() -> bool {
+    let bad_empty: bool = !validate_smf_header([])
+    let bad_sig: bool = !validate_smf_header("not midi at all")
+    let bad_fmt: bool = !validate_smf_header([
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        0x00u8, 0x09u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+    ])
+    let bad_vlq1: Result<VlqRead, MidiError> = try read_vlq([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8], 0u64)
+    let bad_vlq2: Result<VlqRead, MidiError> = try read_vlq([0x81u8], 0u64)
+    let bad_hdr: Result<PeekedHeader, MidiError> = try peek_smf_header([0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8])
+
+    bad_empty && bad_sig && bad_fmt && bad_vlq1.is_err() && bad_vlq2.is_err() && bad_hdr.is_err()
+}
+
+test "budget: peek_smf_header, validate_smf_header, read_vlq, and musical math execute with 0 heap allocs" {
+    assert zero_alloc_header_and_vlq_happy()?
+    assert zero_alloc_header_and_vlq_error_paths()
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_u7_vec(mut t: std.Tape, max_len: u64) -> Vec<u7> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u7> = Vec.with_capacity<u7>(n)
+    for _ in 0u64..n {
+        out.push(u7.new(t.pick(128u64).to_u8()))
+    }
+    out
+}
+
+priv fn draw_midi_message(mut t: std.Tape) -> MidiMessage {
+    let kind: u64 = t.pick(7u64)
+    if kind == 0u64 {
+        .NoteOff { key: u7.new(t.pick(128u64).to_u8()), vel: u7.new(t.pick(128u64).to_u8()) }
+    } else if kind == 1u64 {
+        .NoteOn { key: u7.new(t.pick(128u64).to_u8()), vel: u7.new(t.pick(128u64).to_u8()) }
+    } else if kind == 2u64 {
+        .Aftertouch { key: u7.new(t.pick(128u64).to_u8()), vel: u7.new(t.pick(128u64).to_u8()) }
+    } else if kind == 3u64 {
+        .Controller { controller: u7.new(t.pick(128u64).to_u8()), value: u7.new(t.pick(128u64).to_u8()) }
+    } else if kind == 4u64 {
+        .ProgramChange { program: u7.new(t.pick(128u64).to_u8()) }
+    } else if kind == 5u64 {
+        .ChannelAftertouch { vel: u7.new(t.pick(128u64).to_u8()) }
+    } else {
+        .PitchBend { bend: PitchBend { raw: u14.new(t.pick(16384u64).to_u16()) } }
+    }
+}
+
+priv fn draw_meta_message(mut t: std.Tape) -> MetaMessage {
+    let k: u64 = t.pick(18u64)
+    if k == 0u64 {
+        if t.pick(2u64) == 0u64 { .TrackNumber(.None) } else { .TrackNumber(.Some(t.pick(65536u64).to_u16())) }
+    } else if k == 1u64 {
+        .Text(draw_raw_bytes(mut t, 12u64))
+    } else if k == 2u64 {
+        .Copyright(draw_raw_bytes(mut t, 12u64))
+    } else if k == 3u64 {
+        .TrackName(draw_raw_bytes(mut t, 12u64))
+    } else if k == 4u64 {
+        .InstrumentName(draw_raw_bytes(mut t, 12u64))
+    } else if k == 5u64 {
+        .Lyric(draw_raw_bytes(mut t, 12u64))
+    } else if k == 6u64 {
+        .Marker(draw_raw_bytes(mut t, 12u64))
+    } else if k == 7u64 {
+        .CuePoint(draw_raw_bytes(mut t, 12u64))
+    } else if k == 8u64 {
+        .ProgramName(draw_raw_bytes(mut t, 12u64))
+    } else if k == 9u64 {
+        .DeviceName(draw_raw_bytes(mut t, 12u64))
+    } else if k == 10u64 {
+        .MidiChannel(u4.new(t.pick(16u64).to_u8()))
+    } else if k == 11u64 {
+        .MidiPort(u7.new(t.pick(128u64).to_u8()))
+    } else if k == 12u64 {
+        .Tempo(u24.new((100_000u64 + t.pick(1_500_000u64)).to_u32()))
+    } else if k == 13u64 {
+        let fps: Fps = match t.pick(4u64) {
+            0u64 => .Fps24,
+            1u64 => .Fps25,
+            2u64 => .Fps29,
+            _ => .Fps30,
+        }
+        let smpte: SmpteTime = SmpteTime.new(
+            t.pick(24u64).to_u8(),
+            t.pick(60u64).to_u8(),
+            t.pick(60u64).to_u8(),
+            t.pick(fps.as_int().to_u64()).to_u8(),
+            t.pick(100u64).to_u8(),
+            fps,
+        ) ?? SmpteTime { hour: 0u8, minute: 0u8, second: 0u8, frame: 0u8, subframe: 0u8, fps: .Fps24 }
+        .SmpteOffset(smpte)
+    } else if k == 14u64 {
+        .TimeSignature(
+            (1u64 + t.pick(16u64)).to_u8(),
+            t.pick(6u64).to_u8(),
+            (1u64 + t.pick(96u64)).to_u8(),
+            (1u64 + t.pick(16u64)).to_u8(),
+        )
+    } else if k == 15u64 {
+        let sf: i8 = (t.pick(15u64).to_i64() - 7i64).to_i8()
+        .KeySignature(sf, t.pick(2u64) == 1u64)
+    } else if k == 16u64 {
+        .SequencerSpecific(draw_raw_bytes(mut t, 12u64))
+    } else {
+        // Unassigned meta code 0x33 for Unknown roundtrip
+        .Unknown(0x33u8, draw_raw_bytes(mut t, 8u64))
+    }
+}
+
+priv fn draw_track_event(mut t: std.Tape) -> TrackEvent {
+    let delta_pick: u64 = t.pick(4u64)
+    let delta_val: u32 = if delta_pick == 0u64 {
+        0u32
+    } else if delta_pick == 1u64 {
+        t.pick(128u64).to_u32()
+    } else if delta_pick == 2u64 {
+        t.pick(16384u64).to_u32()
+    } else {
+        t.pick(0x0040_0000u64).to_u32()
+    }
+    let delta: u28 = u28.new(delta_val)
+    let kind_pick: u64 = t.pick(10u64)
+    let kind: TrackEventKind = if kind_pick < 6u64 {
+        // Bias toward Midi events to stress Running Status transitions
+        .Midi {
+            channel: u4.new(t.pick(4u64).to_u8()),
+            message: draw_midi_message(mut t),
+        }
+    } else if kind_pick == 6u64 {
+        .SysEx(draw_raw_bytes(mut t, 16u64))
+    } else if kind_pick == 7u64 {
+        .Escape(draw_raw_bytes(mut t, 16u64))
+    } else {
+        .Meta(draw_meta_message(mut t))
+    }
+    TrackEvent { delta, kind: move kind }
+}
+
+// --- Property & Fuzz Tests ---
+
+test "property: VLQ encode/decode exact bijection across 0..=0x0FFFFFFF" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Test exact tier boundaries plus random values across every VLQ byte-length tier
+    let boundaries: [u32; 9] = [
+        0u32, 1u32, 0x7Fu32, 0x80u32, 0x3FFFu32, 0x4000u32, 0x001F_FFFFu32, 0x0020_0000u32, 0x0FFF_FFFFu32,
+    ]
+    for b in boundaries {
+        let v: u28 = u28.from_checked(b)?
+        let enc: Vec<u8> = encode_vlq(v)
+        assert enc.len() == vlq_len(v)
+        let dec: VlqRead = read_vlq(enc.view_of(), 0u64)?
+        assert dec.value == v
+        assert dec.bytes_read == enc.len()
+    }
+
+    for _ in 0u64..128u64 {
+        let tier: u64 = t.pick(4u64)
+        let raw: u32 = if tier == 0u64 {
+            t.pick(0x80u64).to_u32()
+        } else if tier == 1u64 {
+            (0x80u64 + t.pick(0x3F80u64)).to_u32()
+        } else if tier == 2u64 {
+            (0x4000u64 + t.pick(0x001F_C000u64)).to_u32()
+        } else {
+            (0x0020_0000u64 + t.pick(0x0FE0_0000u64)).to_u32()
+        }
+        let v: u28 = u28.from_checked(raw)?
+        let enc: Vec<u8> = encode_vlq(v)
+        assert enc.len() == vlq_len(v)
+        assert enc.len() >= 1u64 && enc.len() <= 4u64
+        let dec: VlqRead = read_vlq(enc.view_of(), 0u64)?
+        assert dec.value == v
+        assert dec.bytes_read == enc.len()
+    }
+}
+
+test "property: SMF lossless roundtrip encode -> parse_strict (with and without Running Status)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let fmt_pick: u64 = t.pick(3u64)
+        let format: Format = if fmt_pick == 0u64 {
+            .SingleTrack
+        } else if fmt_pick == 1u64 {
+            .Parallel
+        } else {
+            .Sequential
+        }
+        let timing: Timing = if t.pick(2u64) == 0u64 {
+            .Metrical(u15.new((1u64 + t.pick(32767u64)).to_u16()))
+        } else {
+            let fps: Fps = match t.pick(4u64) {
+                0u64 => .Fps24,
+                1u64 => .Fps25,
+                2u64 => .Fps29,
+                _ => .Fps30,
+            }
+            .Timecode(fps, (1u64 + t.pick(255u64)).to_u8())
+        }
+        let track_cnt: u64 = if format == .SingleTrack { 1u64 } else { 1u64 + t.pick(4u64) }
+        let tracks: Vec<Vec<TrackEvent>> = Vec.with_capacity<Vec<TrackEvent>>(track_cnt)
+        for _ in 0u64..track_cnt {
+            let ev_cnt: u64 = t.pick(12u64)
+            let evs: Vec<TrackEvent> = Vec.with_capacity<TrackEvent>(ev_cnt + 1u64)
+            for _ in 0u64..ev_cnt {
+                evs.push(draw_track_event(mut t))
+            }
+            evs.push(TrackEvent { delta: u28.new(t.pick(256u64).to_u32()), kind: .Meta(.EndOfTrack) })
+            tracks.push(move evs)
+        }
+        let smf: Smf = Smf {
+            header: Header { format, timing },
+            tracks: move tracks,
+        }
+
+        let enc_rs: Vec<u8> = encode(smf, true)?
+        let enc_full: Vec<u8> = encode(smf, false)?
+        assert enc_rs.len() <= enc_full.len()
+        assert validate_smf_header(enc_rs.view_of())
+        assert validate_smf_header(enc_full.view_of())
+
+        let reparsed_rs: Smf = parse_strict(enc_rs.view_of())?
+        let reparsed_full: Smf = parse_strict(enc_full.view_of())?
+        let reparsed_lenient: Smf = parse_lenient(enc_rs.view_of())?
+        assert reparsed_rs == smf
+        assert reparsed_full == smf
+        assert reparsed_lenient == smf
+    }
+}
+
+test "property: LiveEvent & MidiStreamParser roundtrip with Running Status and interleaved System Realtime" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rt_bytes: [u8; 6] = [0xF8u8, 0xFAu8, 0xFBu8, 0xFCu8, 0xFEu8, 0xFFu8]
+    for _ in 0u64..24u64 {
+        let count: u64 = 1u64 + t.pick(14u64)
+        let sent: Vec<LiveEvent> = Vec.with_capacity<LiveEvent>(count)
+        let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+        let rs: Option<u8> = .None
+
+        for _ in 0u64..count {
+            let pick: u64 = t.pick(10u64)
+            let ev: LiveEvent = if pick < 6u64 {
+                .Midi {
+                    channel: u4.new(t.pick(3u64).to_u8()),
+                    message: draw_midi_message(mut t),
+                }
+            } else if pick == 6u64 {
+                .Common(.SysEx(draw_u7_vec(mut t, 10u64)))
+            } else if pick == 7u64 {
+                let mtc_code: u8 = t.pick(8u64).to_u8()
+                let mtc_k: MtcQuarterFrameMessage = MtcQuarterFrameMessage.from_code(mtc_code) ?? .FramesLow
+                .Common(.MidiTimeCodeQuarterFrame(mtc_k, u4.new(t.pick(16u64).to_u8())))
+            } else if pick == 8u64 {
+                if t.pick(2u64) == 0u64 {
+                    .Common(.SongPosition(u14.new(t.pick(16384u64).to_u16())))
+                } else {
+                    .Common(.SongSelect(u7.new(t.pick(128u64).to_u8())))
+                }
+            } else {
+                .Common(.TuneRequest)
+            }
+
+            // Verify standalone packet roundtrip
+            let pkt: Vec<u8> = encode_live_event(ev)
+            assert parse_live(pkt.view_of())? == ev
+
+            // Encode into continuous Running-Status wire stream
+            encode_live_event_with_running_status(ev, mut rs, mut wire)
+            sent.push(move ev)
+        }
+
+        // Inject System Realtime bytes at arbitrary positions in the wire stream
+        let wire_raw: Vec<u8> = std.bytes.Bytes.into_vec(move wire)
+        let interleaved: Vec<u8> = Vec.with_capacity<u8>(wire_raw.len() + 8u64)
+        let expected_rt_count: u64 = 0u64
+        for b in wire_raw {
+            if t.pick(5u64) == 0u64 {
+                interleaved.push(rt_bytes[t.pick(6u64)])
+                expected_rt_count += 1u64
+            }
+            interleaved.push(b)
+        }
+
+        // Parse with random chunk sizes
+        let parser: MidiStreamParser = MidiStreamParser.new()
+        let got: Vec<LiveEvent> = Vec.new<LiveEvent>()
+        let pos: u64 = 0u64
+        while pos < interleaved.len() {
+            let step: u64 = 1u64 + t.pick(5u64)
+            let end: u64 = if pos + step <= interleaved.len() { pos + step } else { interleaved.len() }
+            parser.feed_into(interleaved.view_of()[pos..end], mut got)
+            pos = end
+        }
+        parser.flush_into(mut got)
+
+        // Separate Realtime events from Channel/Common events and verify exact preservation!
+        let got_non_rt: Vec<LiveEvent> = Vec.new<LiveEvent>()
+        let got_rt_count: u64 = 0u64
+        for ev in move got {
+            if ev is .Realtime(_) {
+                got_rt_count += 1u64
+            } else {
+                got_non_rt.push(move ev)
+            }
+        }
+        assert got_rt_count == expected_rt_count
+        assert got_non_rt == sent
+    }
+}
+
+test "property: TempoMap monotonicity and tick <-> micros roundtrip across multi-tempo maps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let ppqn: u16 = (96u64 + t.pick(865u64)).to_u16() // 96..=960
+        let n_changes: u64 = 1u64 + t.pick(8u64)
+        let evs: Vec<TrackEvent> = Vec.with_capacity<TrackEvent>(n_changes + 1u64)
+        for _ in 0u64..n_changes {
+            let delta: u32 = (1u64 + t.pick(960u64)).to_u32()
+            // Realistic musical tempos: 200_000 μs (300 BPM) .. 1_500_000 μs (40 BPM)
+            // Always >> ppqn so tick_to_micros is strictly injective
+            let tempo: u32 = (200_000u64 + t.pick(1_300_001u64)).to_u32()
+            evs.push(TrackEvent { delta: u28.new(delta), kind: .Meta(.Tempo(u24.new(tempo))) })
+        }
+        evs.push(TrackEvent { delta: u28.new(480u32), kind: .Meta(.EndOfTrack) })
+        let smf: Smf = Smf {
+            header: Header.new(.SingleTrack, .Metrical(u15.new(ppqn))),
+            tracks: [move evs],
+        }
+        let tm: TempoMap = TempoMap.from_smf(smf)
+        let max_t: u64 = max_track_tick(smf)
+
+        let prev_us: u64 = 0u64
+        for step in 0u64..20u64 {
+            let tick: u64 = (max_t * step) / 20u64
+            let us: u64 = tm.tick_to_micros(tick)
+            assert us >= prev_us
+            assert tm.micros_to_tick(us) == tick
+            assert tm.bpm_at(tick) > 0.0
+            prev_us = us
+        }
+    }
+}
+
+test "fuzz: arbitrary raw bytes never trap on parse, parse_strict, parse_live, MidiStreamParser, or VLQ" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let prefixes: [Vec<u8>; 7] = [
+        [],
+        [0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8],
+        [0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8, 0x4Du8, 0x54u8, 0x72u8, 0x6Bu8],
+        [0x52u8, 0x49u8, 0x46u8, 0x46u8],
+        [0x90u8],
+        [0xF0u8],
+        [0xFFu8],
+    ]
+
+    for _ in 0u64..48u64 {
+        let pfx: Vec<u8> = prefixes[t.pick(7u64)].clone()
+        let tail: Vec<u8> = draw_raw_bytes(mut t, 96u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pfx.len() + tail.len())
+        buf.push_bytes(pfx.view_of())
+        buf.push_bytes(tail.view_of())
+        let raw: [u8] = buf.view_of()
+
+        // Header validator parity + no traps
+        let r_peek: Result<PeekedHeader, MidiError> = try peek_smf_header(raw)
+        assert validate_smf_header(raw) == r_peek.is_ok()
+
+        // VLQ decoders never trap
+        let r_vlq: Result<VlqRead, MidiError> = try read_vlq(raw, 0u64)
+        let r_vlql: Result<VlqRead, MidiError> = try read_vlq_lenient(raw, 0u64)
+        assert r_vlq.is_ok() || r_vlq.is_err()
+        assert r_vlql.is_ok() || r_vlql.is_err()
+
+        // SMF strict & lenient parsers never trap (and if lenient succeeds, timing engine never traps)
+        let r_strict: Result<Smf, MidiError> = try parse_strict(raw)
+        let r_lenient: Result<Smf, MidiError> = try parse_lenient(raw)
+        assert r_strict.is_ok() || r_strict.is_err()
+        if r_lenient is .Ok(smf) {
+            let _ = total_duration_micros(smf)
+            let _ = extract_notes(smf)
+        }
+
+        // Live packet & streaming parsers never trap
+        let r_live: Result<LiveEvent, MidiError> = try parse_live(raw)
+        assert r_live.is_ok() || r_live.is_err()
+        let sp: MidiStreamParser = MidiStreamParser.with_max_sysex_len(128u64)
+        let _ = sp.feed(raw)
+        let _ = sp.flush()
+    }
+}

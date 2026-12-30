@@ -1,0 +1,335 @@
+/// Comprehensive SMF 0/1/2, RIFF/RMID, Running Status, multi-packet SysEx,
+/// all 18 Meta-Events, unknown chunks, real upstream `SysExTest.mid`, and strict vs lenient tests.
+namespace midly
+
+test "SMF Format 0 real binary file with Running Status, Tempo, TimeSignature, and roundtrip" {
+    // Authentic SMF 1.0 Format 0 file (96 PPQN):
+    // Track 0: TimeSig 4/4, Tempo 500000 (120 BPM), NoteOn C4 ch0 vel 64,
+    // Running Status NoteOn E4, NoteOn G4, NoteOn C4 vel 0 (NoteOff), EndOfTrack.
+    let raw: [u8; 55] = [
+        // MThd (len=6, fmt=0, tracks=1, ppqn=96)
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x60u8,
+        // MTrk (len=33 = 0x21)
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x21u8,
+        // delta 0: TimeSignature 4/4 (clocks=24, 32nds=8)
+        0x00u8, 0xFFu8, 0x58u8, 0x04u8, 0x04u8, 0x02u8, 0x18u8, 0x08u8,
+        // delta 0: Tempo 500_000 (0x07A120)
+        0x00u8, 0xFFu8, 0x51u8, 0x03u8, 0x07u8, 0xA1u8, 0x20u8,
+        // delta 0: NoteOn ch0 C4 (60) vel 64
+        0x00u8, 0x90u8, 0x3Cu8, 0x40u8,
+        // delta 0: Running Status NoteOn ch0 E4 (64) vel 64
+        0x00u8, 0x40u8, 0x40u8,
+        // delta 0: Running Status NoteOn ch0 G4 (67) vel 64
+        0x00u8, 0x43u8, 0x40u8,
+        // delta 192 (0x81 0x40): Running Status NoteOn ch0 C4 vel 0
+        0x81u8, 0x40u8, 0x3Cu8, 0x00u8,
+        // delta 0: EndOfTrack
+        0x00u8, 0xFFu8, 0x2Fu8, 0x00u8,
+    ]
+
+    let smf: Smf = parse_strict(raw)?
+    assert smf.header.format == .SingleTrack
+    assert smf.header.timing == .Metrical(u15.new(96u16))
+    assert smf.tracks.len() == 1u64
+    assert smf.tracks[0u64].len() == 7u64
+    assert smf.tracks[0u64][0u64].kind == .Meta(.TimeSignature(4u8, 2u8, 24u8, 8u8))
+    assert smf.tracks[0u64][1u64].kind == .Meta(.Tempo(u24.new(500_000u32)))
+    assert smf.tracks[0u64][2u64].kind == .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(64u8) } }
+    assert smf.tracks[0u64][3u64].kind == .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(64u8), vel: u7.new(64u8) } }
+    assert smf.tracks[0u64][4u64].kind == .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(67u8), vel: u7.new(64u8) } }
+    assert smf.tracks[0u64][5u64].delta == u28.new(192u32)
+    assert smf.tracks[0u64][5u64].kind == .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(0u8) } }
+    assert smf.tracks[0u64][6u64].kind == .Meta(.EndOfTrack)
+
+    // Re-encoding with running_status = true reproduces exact byte-for-byte wire image!
+    let enc_rs: Vec<u8> = encode(smf, true)?
+    assert enc_rs.view_of() == raw
+    // Re-encoding with running_status = false adds 3 explicit status bytes (56 + 3 = 59 bytes)
+    let enc_full: Vec<u8> = encode(smf, false)?
+    assert enc_full.len() == raw.len() + 3u64
+    assert parse_strict(enc_full.view_of())? == smf
+}
+
+test "all 18 official SMF Meta-Events + Unknown + all 7 MidiMessages + SysEx & Escape roundtrip" {
+    let .Some(smpte) = SmpteTime.new(1u8, 2u8, 3u8, 20u8, 50u8, .Fps25) else {
+        assert false
+        return
+    }
+    let track0: Vec<TrackEvent> = [
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.TrackNumber(.Some(42u16))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Text(std.bytes.of_str("General text"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Copyright(std.bytes.of_str("(c) 2026 Blood-Libs"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.TrackName(std.bytes.of_str("Piano Lead"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.InstrumentName(std.bytes.of_str("Acoustic Grand"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Lyric(std.bytes.of_str("La"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Marker(std.bytes.of_str("Chorus"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.CuePoint(std.bytes.of_str("Curtain"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.ProgramName(std.bytes.of_str("Concert Piano"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.DeviceName(std.bytes.of_str("Synth Port A"))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.MidiChannel(u4.new(5u8))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.MidiPort(u7.new(2u8))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Tempo(u24.new(400_000u32))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.SmpteOffset(smpte)) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.TimeSignature(6u8, 3u8, 36u8, 8u8)) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.KeySignature(-3i8, true)) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.KeySignature(4i8, false)) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.SequencerSpecific([0x00u8, 0x00u8, 0x41u8, 0x10u8])) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Unknown(0x42u8, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])) },
+        // All 7 MidiMessage variants across different channels
+        TrackEvent { delta: u28.new(10u32), kind: .Midi { channel: u4.new(0u8), message: .ProgramChange { program: u7.new(1u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .Controller { controller: u7.new(7u8), value: u7.new(100u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(110u8) } } },
+        TrackEvent { delta: u28.new(60u32), kind: .Midi { channel: u4.new(0u8), message: .Aftertouch { key: u7.new(60u8), vel: u7.new(90u8) } } },
+        TrackEvent { delta: u28.new(60u32), kind: .Midi { channel: u4.new(0u8), message: .ChannelAftertouch { vel: u7.new(85u8) } } },
+        TrackEvent { delta: u28.new(60u32), kind: .Midi { channel: u4.new(0u8), message: .PitchBend { bend: PitchBend.from_int(2048i16) } } },
+        TrackEvent { delta: u28.new(120u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOff { key: u7.new(60u8), vel: u7.new(64u8) } } },
+        // Multi-packet SysEx (split across SysEx + Escape continuation)
+        TrackEvent { delta: u28.new(0u32), kind: .SysEx([0x7Eu8, 0x7Fu8, 0x09u8]) },
+        TrackEvent { delta: u28.new(12u32), kind: .Escape([0x01u8, 0xF7u8]) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.EndOfTrack) },
+    ]
+
+    let track1: Vec<TrackEvent> = [
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.TrackNumber(.None)) },
+        TrackEvent { delta: u28.new(480u32), kind: .Midi { channel: u4.new(15u8), message: .NoteOn { key: u7.new(72u8), vel: u7.new(127u8) } } },
+        TrackEvent { delta: u28.new(240u32), kind: .Midi { channel: u4.new(15u8), message: .NoteOff { key: u7.new(72u8), vel: u7.new(0u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.EndOfTrack) },
+    ]
+
+    let smf: Smf = Smf {
+        header: Header.new(.Sequential, .Metrical(u15.new(480u16))),
+        tracks: [move track0, move track1],
+    }
+
+    let bytes_rs: Vec<u8> = encode(smf, true)?
+    let bytes_no_rs: Vec<u8> = encode(smf, false)?
+    assert parse_strict(bytes_rs.view_of())? == smf
+    assert parse_strict(bytes_no_rs.view_of())? == smf
+    assert parse_lenient(bytes_rs.view_of())? == smf
+}
+
+test "real upstream SysExTest.mid (366 bytes): multi-byte VLQ SysEx, lenient pass, strict rejects missing EndOfTrack" {
+    // Exact byte-for-byte fixture from upstream kovaxis/midly test-asset/SysExTest.mid
+    let sysex_test_mid: [u8; 366] = [
+        0x4du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x03u8, 0x00u8, 0x78u8, 0x4du8, 0x54u8,
+        0x72u8, 0x6bu8, 0x00u8, 0x00u8, 0x00u8, 0x19u8, 0x00u8, 0xffu8, 0x58u8, 0x04u8, 0x04u8, 0x02u8, 0x18u8, 0x08u8, 0x00u8, 0xffu8,
+        0x59u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xffu8, 0x51u8, 0x03u8, 0x05u8, 0xb8u8, 0xd8u8, 0x00u8, 0xffu8, 0x2fu8, 0x00u8, 0x4du8,
+        0x54u8, 0x72u8, 0x6bu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x4du8, 0x54u8, 0x72u8, 0x6bu8, 0x00u8, 0x00u8, 0x01u8, 0x2fu8, 0x00u8,
+        0xf0u8, 0x24u8, 0x12u8, 0x53u8, 0x71u8, 0x58u8, 0x23u8, 0x77u8, 0x41u8, 0x56u8, 0x28u8, 0x37u8, 0x45u8, 0x18u8, 0x23u8, 0x75u8,
+        0x41u8, 0x42u8, 0x37u8, 0x54u8, 0x18u8, 0x27u8, 0x35u8, 0x41u8, 0x57u8, 0x23u8, 0x54u8, 0x18u8, 0x72u8, 0x35u8, 0x41u8, 0x42u8,
+        0x73u8, 0x54u8, 0x12u8, 0x53u8, 0x75u8, 0xf7u8, 0x00u8, 0xf0u8, 0x82u8, 0x00u8, 0x51u8, 0x22u8, 0x37u8, 0x54u8, 0x18u8, 0x27u8,
+        0x35u8, 0x41u8, 0x57u8, 0x25u8, 0x48u8, 0x12u8, 0x75u8, 0x41u8, 0x22u8, 0x25u8, 0x48u8, 0x17u8, 0x25u8, 0x48u8, 0x17u8, 0x25u8,
+        0x48u8, 0x17u8, 0x25u8, 0x48u8, 0x17u8, 0x23u8, 0x56u8, 0x48u8, 0x71u8, 0x54u8, 0x75u8, 0x12u8, 0x54u8, 0x51u8, 0x72u8, 0x21u8,
+        0x02u8, 0x39u8, 0x54u8, 0x71u8, 0x02u8, 0x39u8, 0x48u8, 0x61u8, 0x23u8, 0x58u8, 0x47u8, 0x61u8, 0x23u8, 0x28u8, 0x47u8, 0x16u8,
+        0x32u8, 0x45u8, 0x78u8, 0x16u8, 0x34u8, 0x29u8, 0x41u8, 0x27u8, 0x34u8, 0x69u8, 0x01u8, 0x23u8, 0x74u8, 0x61u8, 0x08u8, 0x23u8,
+        0x46u8, 0x71u8, 0x23u8, 0x54u8, 0x79u8, 0x13u8, 0x26u8, 0x34u8, 0x47u8, 0x12u8, 0x36u8, 0x59u8, 0x18u8, 0x27u8, 0x34u8, 0x60u8,
+        0x12u8, 0x38u8, 0x47u8, 0x16u8, 0x20u8, 0x35u8, 0x57u8, 0x13u8, 0x26u8, 0x49u8, 0x21u8, 0x23u8, 0x65u8, 0x19u8, 0x52u8, 0x34u8,
+        0x61u8, 0x02u8, 0x35u8, 0x47u8, 0x61u8, 0x23u8, 0x04u8, 0x17u8, 0x13u8, 0x26u8, 0x49u8, 0x61u8, 0x75u8, 0x62u8, 0x19u8, 0x38u8,
+        0x74u8, 0x61u8, 0x02u8, 0x38u8, 0x47u8, 0x16u8, 0x32u8, 0x59u8, 0x41u8, 0x72u8, 0x36u8, 0x49u8, 0x18u8, 0x23u8, 0x75u8, 0x60u8,
+        0x12u8, 0x43u8, 0x71u8, 0x62u8, 0x38u8, 0x35u8, 0x71u8, 0x32u8, 0x08u8, 0x41u8, 0x26u8, 0x38u8, 0x65u8, 0x17u8, 0x49u8, 0x11u8,
+        0x23u8, 0x75u8, 0x60u8, 0x12u8, 0x44u8, 0x76u8, 0x10u8, 0x23u8, 0x57u8, 0x41u8, 0x69u8, 0x52u8, 0x37u8, 0x51u8, 0x28u8, 0x64u8,
+        0x56u8, 0x28u8, 0x71u8, 0x23u8, 0x60u8, 0x12u8, 0x34u8, 0x67u8, 0x31u8, 0x25u8, 0x60u8, 0x12u8, 0x38u8, 0x74u8, 0x51u8, 0x32u8,
+        0x04u8, 0x21u8, 0x27u8, 0x35u8, 0x61u8, 0x02u8, 0x37u8, 0x56u8, 0x57u8, 0x08u8, 0x12u8, 0x36u8, 0x58u8, 0x01u8, 0x23u8, 0x65u8,
+        0x51u8, 0x23u8, 0x64u8, 0x60u8, 0x71u8, 0x23u8, 0x64u8, 0x51u8, 0x52u8, 0x37u8, 0x54u8, 0x18u8, 0x27u8, 0x35u8, 0x41u8, 0x27u8,
+        0x25u8, 0x48u8, 0x12u8, 0x75u8, 0x41u8, 0x67u8, 0x25u8, 0x48u8, 0x17u8, 0x25u8, 0x48u8, 0x17u8, 0x25u8, 0x48u8, 0x17u8, 0x25u8,
+        0x48u8, 0x17u8, 0x23u8, 0x56u8, 0x48u8, 0x71u8, 0x54u8, 0x67u8, 0x12u8, 0x54u8, 0x51u8, 0x72u8, 0x71u8, 0x02u8, 0x39u8, 0x24u8,
+        0x71u8, 0x02u8, 0x39u8, 0x48u8, 0x61u8, 0x23u8, 0x58u8, 0x47u8, 0x61u8, 0xf7u8, 0x00u8, 0xf0u8, 0x01u8, 0xf7u8,
+    ]
+
+    let peek: PeekedHeader = peek_smf_header(sysex_test_mid)?
+    assert peek.header.format == .Parallel
+    assert peek.header.timing == .Metrical(u15.new(120u16))
+    assert peek.track_count == 3u16
+
+    // Strict mode catches missing EndOfTrack on track 1 (empty MTrk chunk)
+    let r_strict: Result<Smf, MidiError> = try parse_strict(sysex_test_mid)
+    assert r_strict == .Err(.MissingEndOfTrack { track: 1u64 })
+
+    // Lenient mode parses cleanly
+    let smf: Smf = parse(sysex_test_mid)?
+    assert smf.tracks.len() == 3u64
+    assert smf.tracks[0u64].len() == 4u64
+    assert smf.tracks[1u64].len() == 0u64
+    assert smf.tracks[2u64].len() == 3u64
+
+    // Check tempo (0x05B8D8 = 375_000 μs = 160 BPM)
+    let tm: TempoMap = TempoMap.from_smf(smf)
+    assert tm.bpm_at(0u64) == 160.0
+
+    // Check all 3 SysEx lengths (36, 256, 1) and LiveEvent conversion
+    if smf.tracks[2u64][0u64].kind is .SysEx(s0) {
+        assert s0.len() == 36u64
+        assert s0[35u64] == 0xF7u8
+    } else {
+        assert false
+    }
+    if smf.tracks[2u64][1u64].kind is .SysEx(s1) {
+        assert s1.len() == 256u64
+        assert s1[255u64] == 0xF7u8
+    } else {
+        assert false
+    }
+    if smf.tracks[2u64][2u64].kind is .SysEx(s2) {
+        assert s2.len() == 1u64
+        assert s2[0u64] == 0xF7u8
+    } else {
+        assert false
+    }
+    assert smf.tracks[2u64][2u64].kind.as_live_event() == .Some(.Common(.SysEx([])))
+
+    // Exact byte-for-byte rewrite match!
+    let rewritten: Vec<u8> = encode(smf, true)?
+    assert rewritten.view_of() == sysex_test_mid
+    assert parse_lenient(rewritten.view_of())? == smf
+}
+
+test "unknown chunks skipped per SMF 1.0 spec + RIFF/RMID container unwrapping" {
+    // Build a valid SMF with an unknown "XTRA" chunk between MThd and MTrk and a trailing "JUNK" chunk
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // MThd: Format 0, 1 track, SMPTE 30fps x 100 subframes (0xE264)
+    out.push_bytes([0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0xE2u8, 0x64u8])
+    // Unknown chunk "XTRA" of length 5
+    out.push_bytes([0x58u8, 0x54u8, 0x52u8, 0x41u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8])
+    // MTrk with 1 NoteOn + EndOfTrack
+    out.push_bytes([0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x08u8, 0x00u8, 0x92u8, 0x3Cu8, 0x7Fu8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8])
+    // Trailing unknown chunk "JUNK" of length 2
+    out.push_bytes([0x4Au8, 0x55u8, 0x4Eu8, 0x4Bu8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0xFFu8, 0xFFu8])
+
+    let smf: Smf = parse_strict(out.view_of())?
+    assert smf.header.format == .SingleTrack
+    assert smf.header.timing == .Timecode(.Fps30, 100u8)
+    assert smf.tracks.len() == 1u64
+    assert smf.tracks[0u64].len() == 2u64
+
+    // Wrap the exact same SMF inside a RIFF/RMID container with an odd-sized INFO chunk before `data`
+    let rmid: std.bytes.Bytes = std.bytes.Bytes.new()
+    let smf_len: u32 = out.len().to_u32()
+    // "RIFF" + size + "RMID" + "INFO"(3 bytes + 1 pad) + "data" + smf_len + smf_bytes
+    let riff_body_len: u32 = 4u32 + 8u32 + 4u32 + 8u32 + smf_len
+    rmid.push_str("RIFF")
+    rmid.push_u32_le(riff_body_len)
+    rmid.push_str("RMID")
+    rmid.push_str("INFO")
+    rmid.push_u32_le(3u32)
+    rmid.push_bytes([0x61u8, 0x62u8, 0x63u8, 0x00u8]) // 3 bytes + 1 word-alignment pad
+    rmid.push_str("data")
+    rmid.push_u32_le(smf_len)
+    rmid.push_bytes(out.view_of())
+
+    let peek_rmid: PeekedHeader = peek_smf_header(rmid.view_of())?
+    assert peek_rmid.is_rmid
+    assert peek_rmid.header == smf.header
+    let parsed_rmid: Smf = parse_strict(rmid.view_of())?
+    assert parsed_rmid == smf
+}
+
+test "strict vs lenient error rejection paths" {
+    // 1. Missing EndOfTrack: strict fails, lenient passes
+    let no_eot: [u8; 26] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x90u8, 0x3Cu8, 0x40u8,
+    ]
+    let r_no_eot: Result<Smf, MidiError> = try parse_strict(no_eot)
+    assert r_no_eot == .Err(.MissingEndOfTrack { track: 0u64 })
+    let l_no_eot: Smf = parse_lenient(no_eot)?
+    assert l_no_eot.tracks[0u64].len() == 1u64
+
+    // 2. Track count mismatch (header claims 2, only 1 present)
+    let bad_cnt: [u8; 26] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8,
+    ]
+    let r_cnt: Result<Smf, MidiError> = try parse_strict(bad_cnt)
+    assert r_cnt == .Err(.InvalidTrackCount { expected: 2u16, found: 1u64 })
+    assert parse_lenient(bad_cnt)?.tracks.len() == 1u64
+
+    // 3. SingleTrack (Format 0) with 2 tracks: strict fails
+    let single_two: [u8; 38] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8,
+    ]
+    let r_s2: Result<Smf, MidiError> = try parse_strict(single_two)
+    assert r_s2 == .Err(.InvalidTrackCount { expected: 1u16, found: 2u64 })
+
+    // 4. Data byte without active running status
+    let bad_rs: [u8; 25] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x3Cu8, 0x40u8,
+    ]
+    let r_rs: Result<Smf, MidiError> = try parse_strict(bad_rs)
+    assert r_rs == .Err(.InvalidStatus { byte: 0x3Cu8, at: 23u64 })
+
+    // 5. System Realtime byte (0xF8) disallowed in SMF
+    let bad_rt: [u8; 24] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0xF8u8,
+    ]
+    let r_rt: Result<Smf, MidiError> = try parse_strict(bad_rt)
+    assert r_rt == .Err(.InvalidStatus { byte: 0xF8u8, at: 24u64 })
+
+    // 6. Data byte with top bit set (0x85) inside NoteOn
+    let bad_db: [u8; 26] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x90u8, 0x85u8, 0x40u8,
+    ]
+    let r_db: Result<Smf, MidiError> = try parse_strict(bad_db)
+    assert r_db == .Err(.InvalidDataByte { byte: 0x85u8, at: 24u64 })
+
+    // 7. Duplicate MThd chunk: strict fails with DuplicateHeader, lenient ignores duplicate and parses track
+    let dup_hdr: [u8; 40] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8,
+    ]
+    let r_dup: Result<Smf, MidiError> = try parse_strict(dup_hdr)
+    assert r_dup == .Err(.DuplicateHeader { at: 14u64 })
+    assert parse_lenient(dup_hdr)?.tracks.len() == 1u64
+
+    // 8. Truncated MTrk chunk: declared length 100, actual 8 bytes -> strict fails UnexpectedEof, lenient recovers event
+    let trunc_trk: [u8; 30] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x64u8,
+        0x00u8, 0x90u8, 0x3Cu8, 0x7Fu8,
+        0x00u8, 0xFFu8, 0x2Fu8, 0x00u8,
+    ]
+    let r_tr: Result<Smf, MidiError> = try parse_strict(trunc_trk)
+    assert r_tr == .Err(.UnexpectedEof { at: 22u64 })
+    assert parse_lenient(trunc_trk)?.tracks[0u64].len() == 2u64
+
+    // 9. Malformed meta-event lengths (Tempo with only 2 bytes): strict rejects, lenient yields MetaMessage.Unknown
+    let bad_meta: [u8; 31] = [
+        0x4Du8, 0x54u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8,
+        0x4Du8, 0x54u8, 0x72u8, 0x6Bu8, 0x00u8, 0x00u8, 0x00u8, 0x09u8,
+        0x00u8, 0xFFu8, 0x51u8, 0x02u8, 0x07u8, 0xA1u8,
+        0x00u8, 0xFFu8, 0x2Fu8,
+    ]
+    let r_bm: Result<Smf, MidiError> = try parse_strict(bad_meta)
+    assert r_bm == .Err(.InvalidMetaEvent { kind: 0x51u8, at: 24u64 })
+    let l_bm: Smf = parse_lenient(bad_meta)?
+    assert l_bm.tracks[0u64][0u64].kind == .Meta(.Unknown(0x51u8, [0x07u8, 0xA1u8]))
+}
+
+test "Running Status reset across Meta, SysEx, and Escape boundaries in encoder and decoder" {
+    let track: Vec<TrackEvent> = [
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(100u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(64u8), vel: u7.new(100u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Text([0x41u8])) },
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(67u8), vel: u7.new(100u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .SysEx([0x7Eu8, 0xF7u8]) },
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(72u8), vel: u7.new(100u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Escape([0x01u8]) },
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(76u8), vel: u7.new(100u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.EndOfTrack) },
+    ]
+    let smf: Smf = Smf {
+        header: Header.new(.SingleTrack, .Metrical(u15.new(480u16))),
+        tracks: [move track],
+    }
+    let enc_rs: Vec<u8> = encode(smf, true)?
+    let enc_full: Vec<u8> = encode(smf, false)?
+    // Only event[1] saves 1 status byte; events[3], [5], [7] MUST re-emit 0x90 after Meta/SysEx/Escape!
+    assert enc_rs.len() + 1u64 == enc_full.len()
+    assert parse_strict(enc_rs.view_of())? == smf
+}

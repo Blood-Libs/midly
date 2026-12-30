@@ -1,0 +1,518 @@
+/// Tempo Map (`O(log N)` binary search), deterministic multi-track timeline merger (`merge_tracks`),
+/// and paired note extractor (`extract_notes`).
+namespace midly
+
+/// Default SMF tempo when no `MetaMessage.Tempo` has occurred yet: `500_000` μs/quarter (120 BPM).
+pub fn default_tempo_micros() -> u32 {
+    500_000u32
+}
+
+/// Overflow-safe rounded `(a * b) / d` using pure `u64` arithmetic.
+priv fn mul_div_round_u64(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0u64 || a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    let q: u64 = a / d
+    let r: u64 = a % d
+    let half: u64 = d / 2u64
+    let rem_part: u64 = if r <= (std.u64.MAX - half) / b {
+        (r * b + half) / d
+    } else {
+        let f: f64 = (r.to_f64() * b.to_f64()) / d.to_f64() + 0.5
+        f.to_u64()
+    }
+    if q > std.u64.MAX / b {
+        return std.u64.MAX
+    }
+    let main_part: u64 = q * b
+    if main_part > std.u64.MAX - rem_part {
+        std.u64.MAX
+    } else {
+        main_part + rem_part
+    }
+}
+
+/// A single entry in a `TempoMap`: effective starting at `tick` (`time_micros`).
+@derive(Copy, Eq, Hash, Show)
+pub struct TempoPoint {
+    /// Absolute MIDI tick where this tempo takes effect.
+    pub tick: u64,
+    /// Cumulative real time in microseconds at `tick`.
+    pub time_micros: u64,
+    /// Tempo in microseconds per quarter note (`500_000` = 120 BPM).
+    pub tempo_micros_per_quarter: u32,
+}
+
+/// Piecewise-linear tick ↔ microsecond timing map built from an `Smf`.
+/// Supports both `Timing.Metrical` (PPQN + `MetaMessage.Tempo` changes) and SMPTE `Timing.Timecode`.
+@derive(Eq, Hash, Show)
+pub struct TempoMap {
+    /// File timing division from the SMF header.
+    pub timing: Timing,
+    /// Strictly increasing-tick tempo segments, always starting at `tick = 0`.
+    pub points: Vec<TempoPoint>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct RawTempoChange {
+    priv abs_tick: u64,
+    priv track_index: u64,
+    priv seq_index: u64,
+    priv tempo_us: u32,
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn delta_ticks_to_micros(timing: Timing, delta_ticks: u64, tempo_us: u32) -> u64 {
+    if delta_ticks == 0u64 {
+        return 0u64
+    }
+    match timing {
+        .Metrical(ppqn) => {
+            let p: u64 = ppqn.as_int().to_u64()
+            if p == 0u64 {
+                return 0u64
+            }
+            mul_div_round_u64(delta_ticks, tempo_us.to_u64(), p)
+        }
+        .Timecode(fps, subframe) => {
+            let sf: u64 = subframe.to_u64()
+            if sf == 0u64 {
+                return 0u64
+            }
+            match fps {
+                .Fps29 => {
+                    // Exact 29.97 drop-frame = 30000 / 1001 fps => 1 tick = 100_100 / (3 * sf) μs
+                    mul_div_round_u64(delta_ticks, 100_100u64, 3u64 * sf)
+                }
+                _ => {
+                    let tps: u64 = fps.as_int().to_u64() * sf
+                    mul_div_round_u64(delta_ticks, 1_000_000u64, tps)
+                }
+            }
+        }
+    }
+}
+
+priv fn delta_micros_to_ticks(timing: Timing, delta_micros: u64, tempo_us: u32) -> u64 {
+    if delta_micros == 0u64 {
+        return 0u64
+    }
+    match timing {
+        .Metrical(ppqn) => {
+            let p: u64 = ppqn.as_int().to_u64()
+            let t: u64 = tempo_us.to_u64()
+            if p == 0u64 || t == 0u64 {
+                return 0u64
+            }
+            mul_div_round_u64(delta_micros, p, t)
+        }
+        .Timecode(fps, subframe) => {
+            let sf: u64 = subframe.to_u64()
+            if sf == 0u64 {
+                return 0u64
+            }
+            match fps {
+                .Fps29 => mul_div_round_u64(delta_micros, 3u64 * sf, 100_100u64),
+                _ => {
+                    let tps: u64 = fps.as_int().to_u64() * sf
+                    mul_div_round_u64(delta_micros, tps, 1_000_000u64)
+                }
+            }
+        }
+    }
+}
+
+/// Extract all `MetaMessage.Tempo` events across all tracks of `smf` in absolute tick order
+/// and construct an `O(log N)` lookup `TempoMap` (defaulting to 500,000 μs/quarter = 120 BPM before the first event).
+pub fn TempoMap.from_smf(smf: Smf) -> TempoMap {
+    let raw: Vec<RawTempoChange> = Vec.new<RawTempoChange>()
+    for ti in 0u64..smf.tracks.len() {
+        let abs_tick: u64 = 0u64
+        let track_len: u64 = smf.tracks[ti].len()
+        for si in 0u64..track_len {
+            let ev_delta: u64 = smf.tracks[ti][si].delta.as_int().to_u64()
+            abs_tick += ev_delta
+            if smf.tracks[ti][si].kind is .Meta(.Tempo(us)) {
+                raw.push(RawTempoChange {
+                    abs_tick,
+                    track_index: ti,
+                    seq_index: si,
+                    tempo_us: us.as_int(),
+                })
+            }
+        }
+    }
+
+    raw.sort_by { (a: RawTempoChange, b: RawTempoChange) -> Ordering =>
+        let c0: Ordering = cmp_u64(a.abs_tick, b.abs_tick)
+        if c0 != .Equal {
+            c0
+        } else {
+            let c1: Ordering = cmp_u64(a.track_index, b.track_index)
+            if c1 != .Equal {
+                c1
+            } else {
+                cmp_u64(a.seq_index, b.seq_index)
+            }
+        }
+    }
+
+    let points: Vec<TempoPoint> = Vec.with_capacity<TempoPoint>(raw.len() + 1u64)
+    points.push(TempoPoint {
+        tick: 0u64,
+        time_micros: 0u64,
+        tempo_micros_per_quarter: default_tempo_micros(),
+    })
+
+    for chg in raw {
+        let last_idx: u64 = points.len() - 1u64
+        let last: TempoPoint = points[last_idx]
+        if chg.abs_tick == last.tick {
+            // Multiple tempo events at the same tick: latest event wins
+            points[last_idx] = TempoPoint {
+                tick: last.tick,
+                time_micros: last.time_micros,
+                tempo_micros_per_quarter: chg.tempo_us,
+            }
+        } else {
+            let dt: u64 = chg.abs_tick - last.tick
+            let d_us: u64 = delta_ticks_to_micros(smf.header.timing, dt, last.tempo_micros_per_quarter)
+            let next_us: u64 = if last.time_micros > std.u64.MAX - d_us {
+                std.u64.MAX
+            } else {
+                last.time_micros + d_us
+            }
+            points.push(TempoPoint {
+                tick: chg.abs_tick,
+                time_micros: next_us,
+                tempo_micros_per_quarter: chg.tempo_us,
+            })
+        }
+    }
+
+    TempoMap {
+        timing: smf.header.timing,
+        points: move points,
+    }
+}
+
+/// Binary search for the largest index `i` with `map.points[i].tick <= tick` (`O(log N)`).
+priv fn find_segment_by_tick(map: TempoMap, tick: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = map.points.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if map.points[mid].tick <= tick {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Binary search for the largest index `i` with `map.points[i].time_micros <= micros` (`O(log N)`).
+priv fn find_segment_by_micros(map: TempoMap, micros: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = map.points.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if map.points[mid].time_micros <= micros {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Convert an absolute MIDI `tick` to elapsed microseconds in `O(log N)` time.
+pub fn TempoMap.tick_to_micros(map: TempoMap, tick: u64) -> u64 {
+    if map.points.is_empty() {
+        return delta_ticks_to_micros(map.timing, tick, default_tempo_micros())
+    }
+    let idx: u64 = find_segment_by_tick(map, tick)
+    let seg: TempoPoint = map.points[idx]
+    let dt: u64 = tick - seg.tick
+    let d_us: u64 = delta_ticks_to_micros(map.timing, dt, seg.tempo_micros_per_quarter)
+    if seg.time_micros > std.u64.MAX - d_us {
+        std.u64.MAX
+    } else {
+        seg.time_micros + d_us
+    }
+}
+
+/// Convert elapsed `micros` to the corresponding absolute MIDI tick in `O(log N)` time.
+pub fn TempoMap.micros_to_tick(map: TempoMap, micros: u64) -> u64 {
+    if map.points.is_empty() {
+        return delta_micros_to_ticks(map.timing, micros, default_tempo_micros())
+    }
+    let idx: u64 = find_segment_by_micros(map, micros)
+    let seg: TempoPoint = map.points[idx]
+    let d_us: u64 = micros - seg.time_micros
+    let dt: u64 = delta_micros_to_ticks(map.timing, d_us, seg.tempo_micros_per_quarter)
+    if seg.tick > std.u64.MAX - dt {
+        std.u64.MAX
+    } else {
+        seg.tick + dt
+    }
+}
+
+/// Effective tempo in beats per minute (quarter notes / minute) at absolute `tick` (`O(log N)`).
+pub fn TempoMap.bpm_at(map: TempoMap, tick: u64) -> f64 {
+    let us: u32 = if map.points.is_empty() {
+        default_tempo_micros()
+    } else {
+        map.points[find_segment_by_tick(map, tick)].tempo_micros_per_quarter
+    }
+    if us == 0u32 {
+        0.0
+    } else {
+        60_000_000.0 / us.to_f64()
+    }
+}
+
+/// Compute the maximum end tick across all tracks in `smf`.
+pub fn max_track_tick(smf: Smf) -> u64 {
+    let max_t: u64 = 0u64
+    for track in smf.tracks {
+        let abs_t: u64 = 0u64
+        for ev in track {
+            abs_t += ev.delta.as_int().to_u64()
+        }
+        if abs_t > max_t {
+            max_t = abs_t
+        }
+    }
+    max_t
+}
+
+/// Total playback duration of `smf` in microseconds using a pre-built `TempoMap`.
+pub fn TempoMap.total_duration_micros(map: TempoMap, smf: Smf) -> u64 {
+    map.tick_to_micros(max_track_tick(smf))
+}
+
+/// Total playback duration of `smf` in microseconds.
+pub fn total_duration_micros(smf: Smf) -> u64 {
+    let map: TempoMap = TempoMap.from_smf(smf)
+    map.total_duration_micros(smf)
+}
+
+// --- Multi-Track Timeline Merging ---
+
+/// An SMF `TrackEvent` placed on a unified global timeline with absolute tick and microsecond timestamps.
+@derive(Eq, Hash, Show)
+pub struct TimedEvent {
+    /// Absolute tick position from start of file.
+    pub abs_tick: u64,
+    /// Real time position in microseconds from start of file.
+    pub time_micros: u64,
+    /// Originating track index (`0..smf.tracks.len()`).
+    pub track_index: u64,
+    /// Originating event sequence index inside its track.
+    pub seq_index: u64,
+    /// The underlying track event.
+    pub event: TrackEvent,
+}
+
+/// Merge all tracks of `smf` into a single deterministically ordered timeline sorted by
+/// `(abs_tick, track_index, seq_index)`, annotated with both `abs_tick` and `time_micros`.
+pub fn merge_tracks(smf: Smf) -> Vec<TimedEvent> {
+    let map: TempoMap = TempoMap.from_smf(smf)
+    let total_evs: u64 = 0u64
+    for track in smf.tracks {
+        total_evs += track.len()
+    }
+    let merged: Vec<TimedEvent> = Vec.with_capacity<TimedEvent>(total_evs)
+    for ti in 0u64..smf.tracks.len() {
+        let abs_tick: u64 = 0u64
+        let track_len: u64 = smf.tracks[ti].len()
+        for si in 0u64..track_len {
+            let ev: TrackEvent = smf.tracks[ti][si].clone()
+            abs_tick += ev.delta.as_int().to_u64()
+            let time_micros: u64 = map.tick_to_micros(abs_tick)
+            merged.push(TimedEvent {
+                abs_tick,
+                time_micros,
+                track_index: ti,
+                seq_index: si,
+                event: move ev,
+            })
+        }
+    }
+
+    merged.sort_by { (a: TimedEvent, b: TimedEvent) -> Ordering =>
+        let c0: Ordering = cmp_u64(a.abs_tick, b.abs_tick)
+        if c0 != .Equal {
+            c0
+        } else {
+            let c1: Ordering = cmp_u64(a.track_index, b.track_index)
+            if c1 != .Equal {
+                c1
+            } else {
+                cmp_u64(a.seq_index, b.seq_index)
+            }
+        }
+    }
+    merged
+}
+
+// --- Paired Note Extraction ---
+
+/// A musical note formed by pairing `NoteOn (vel > 0)` with `NoteOff` or `NoteOn (vel == 0)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct NoteSpan {
+    /// MIDI channel (`0..=15`).
+    pub channel: u4,
+    /// MIDI key (`0..=127`).
+    pub key: u7,
+    /// Attack velocity (`1..=127`).
+    pub velocity: u7,
+    /// Release velocity (`0..=127`, `0` when released via `NoteOn` with `vel == 0`).
+    pub release_velocity: u7,
+    /// Note-on absolute tick.
+    pub start_tick: u64,
+    /// Note-off absolute tick.
+    pub end_tick: u64,
+    /// Note-on real time in microseconds.
+    pub start_micros: u64,
+    /// Note-off real time in microseconds.
+    pub end_micros: u64,
+    /// Originating track index.
+    pub track_index: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActiveNote {
+    priv track_index: u64,
+    priv channel: u4,
+    priv key: u7,
+    priv velocity: u7,
+    priv start_tick: u64,
+    priv start_micros: u64,
+}
+
+priv fn find_active_note(active: [ActiveNote], track_index: u64, channel: u4, key: u7) -> Option<u64> {
+    // Prefer same track + channel + key (FIFO)
+    for i in 0u64..active.len() {
+        let a: ActiveNote = active[i]
+        if a.track_index == track_index && a.channel == channel && a.key == key {
+            return .Some(i)
+        }
+    }
+    // Fallback: match channel + key across tracks (FIFO)
+    for i in 0u64..active.len() {
+        let a: ActiveNote = active[i]
+        if a.channel == channel && a.key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Extract all paired notes from `smf` by matching `NoteOn (vel > 0)` with `NoteOff` or `NoteOn (vel == 0)`
+/// in FIFO order, returning spans sorted by `(start_tick, end_tick, channel, key, track_index)`.
+pub fn extract_notes(smf: Smf) -> Vec<NoteSpan> {
+    let timeline: Vec<TimedEvent> = merge_tracks(smf)
+    let active: Vec<ActiveNote> = Vec.new<ActiveNote>()
+    let notes: Vec<NoteSpan> = Vec.new<NoteSpan>()
+
+    for te in timeline {
+        if te.event.kind is .Midi { channel, message } {
+            match message {
+                .NoteOn { key, vel } if vel.as_int() > 0u8 => {
+                    active.push(ActiveNote {
+                        track_index: te.track_index,
+                        channel,
+                        key,
+                        velocity: vel,
+                        start_tick: te.abs_tick,
+                        start_micros: te.time_micros,
+                    })
+                }
+                .NoteOn { key, vel } => {
+                    // vel == 0 acts as NoteOff
+                    if find_active_note(active.view_of(), te.track_index, channel, key) is .Some(idx) {
+                        let started: ActiveNote = active.remove(idx) ?? ActiveNote {
+                            track_index: te.track_index,
+                            channel,
+                            key,
+                            velocity: vel,
+                            start_tick: te.abs_tick,
+                            start_micros: te.time_micros,
+                        }
+                        notes.push(NoteSpan {
+                            channel: started.channel,
+                            key: started.key,
+                            velocity: started.velocity,
+                            release_velocity: u7.new(0u8),
+                            start_tick: started.start_tick,
+                            end_tick: te.abs_tick,
+                            start_micros: started.start_micros,
+                            end_micros: te.time_micros,
+                            track_index: started.track_index,
+                        })
+                    }
+                }
+                .NoteOff { key, vel } => {
+                    if find_active_note(active.view_of(), te.track_index, channel, key) is .Some(idx) {
+                        let started: ActiveNote = active.remove(idx) ?? ActiveNote {
+                            track_index: te.track_index,
+                            channel,
+                            key,
+                            velocity: vel,
+                            start_tick: te.abs_tick,
+                            start_micros: te.time_micros,
+                        }
+                        notes.push(NoteSpan {
+                            channel: started.channel,
+                            key: started.key,
+                            velocity: started.velocity,
+                            release_velocity: vel,
+                            start_tick: started.start_tick,
+                            end_tick: te.abs_tick,
+                            start_micros: started.start_micros,
+                            end_micros: te.time_micros,
+                            track_index: started.track_index,
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    notes.sort_by { (a: NoteSpan, b: NoteSpan) -> Ordering =>
+        let c0: Ordering = cmp_u64(a.start_tick, b.start_tick)
+        if c0 != .Equal {
+            c0
+        } else {
+            let c1: Ordering = cmp_u64(a.end_tick, b.end_tick)
+            if c1 != .Equal {
+                c1
+            } else {
+                let c2: Ordering = cmp_u64(a.channel.as_int().to_u64(), b.channel.as_int().to_u64())
+                if c2 != .Equal {
+                    c2
+                } else {
+                    let c3: Ordering = cmp_u64(a.key.as_int().to_u64(), b.key.as_int().to_u64())
+                    if c3 != .Equal {
+                        c3
+                    } else {
+                        cmp_u64(a.track_index, b.track_index)
+                    }
+                }
+            }
+        }
+    }
+    notes
+}

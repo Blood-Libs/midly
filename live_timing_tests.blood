@@ -1,0 +1,353 @@
+/// Unit tests for Live MIDI 1.0 packet API (`parse_live`, `encode_live_event`),
+/// stateful `MidiStreamParser` (Running Status + interleaved System Realtime),
+/// `TempoMap` (multi-tempo binary search + SMPTE), `merge_tracks`, and `extract_notes`.
+namespace midly
+
+priv fn abs_f64_lt(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+test "LiveEvent: channel messages, trailing bytes, all System Common & Realtime, and SMF conversion" {
+    // Trailing bytes allowed per upstream midly test `live_trailing_bytes`
+    let ev1: LiveEvent = parse_live([0x93u8, 0x7Fu8, 0x7Fu8, 0x34u8])?
+    assert ev1 == .Midi { channel: u4.new(3u8), message: .NoteOn { key: u7.new(0x7Fu8), vel: u7.new(0x7Fu8) } }
+    assert encode_live_event(ev1) == [0x93u8, 0x7Fu8, 0x7Fu8]
+
+    let ev2: LiveEvent = parse_live([0x93u8, 0x7Fu8, 0x7Fu8, 0x80u8, 0xFFu8])?
+    assert ev2 == ev1
+
+    // All System Common (matching upstream `live_system`)
+    let sysex: LiveEvent = parse_live([0xF0u8, 0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0xF7u8])?
+    assert sysex == .Common(.SysEx([u7.new(0x68u8), u7.new(0x65u8), u7.new(0x6Cu8), u7.new(0x6Cu8), u7.new(0x6Fu8)]))
+    assert encode_live_event(sysex) == [0xF0u8, 0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0xF7u8]
+    // Roundtrip TrackEventKind <-> LiveEvent
+    let tk_sysex: TrackEventKind = sysex.to_track_event_kind()
+    assert tk_sysex.as_live_event() == .Some(sysex)
+
+    let mtc: LiveEvent = parse_live([0xF1u8, 0x36u8])?
+    assert mtc == .Common(.MidiTimeCodeQuarterFrame(.SecondsHigh, u4.new(6u8)))
+    assert encode_live_event(mtc) == [0xF1u8, 0x36u8]
+
+    let spp: LiveEvent = parse_live([0xF2u8, 0x08u8, 0x01u8])?
+    assert spp == .Common(.SongPosition(u14.new(136u16)))
+    assert encode_live_event(spp) == [0xF2u8, 0x08u8, 0x01u8]
+
+    let song: LiveEvent = parse_live([0xF3u8, 0x01u8])?
+    assert song == .Common(.SongSelect(u7.new(1u8)))
+    assert encode_live_event(song) == [0xF3u8, 0x01u8]
+
+    let tune: LiveEvent = parse_live([0xF6u8])?
+    assert tune == .Common(.TuneRequest)
+    assert encode_live_event(tune) == [0xF6u8]
+
+    // All System Realtime
+    assert parse_live([0xF8u8])? == .Realtime(.TimingClock)
+    assert parse_live([0xFAu8])? == .Realtime(.Start)
+    assert parse_live([0xFBu8])? == .Realtime(.Continue)
+    assert parse_live([0xFCu8])? == .Realtime(.Stop)
+    assert parse_live([0xFEu8])? == .Realtime(.ActiveSensing)
+    assert parse_live([0xFFu8])? == .Realtime(.Reset)
+    assert parse_live([0xF9u8])? == .Realtime(.Undefined(0xF9u8))
+    assert encode_live_event(.Realtime(.TimingClock)) == [0xF8u8]
+    assert encode_live_event(.Realtime(.Reset)) == [0xFFu8]
+    assert LiveEvent.Realtime(.Start).to_track_event_kind() == .Escape([0xFAu8])
+
+    // Invalid live packets
+    let e_empty: Result<LiveEvent, MidiError> = try parse_live([])
+    assert e_empty == .Err(.Empty)
+    let e_data: Result<LiveEvent, MidiError> = try parse_live([0x40u8, 0x7Fu8])
+    assert e_data == .Err(.InvalidStatus { byte: 0x40u8, at: 0u64 })
+    let e_trunc: Result<LiveEvent, MidiError> = try parse_live([0x90u8, 0x3Cu8])
+    assert e_trunc == .Err(.UnexpectedEof { at: 1u64 })
+}
+
+test "MidiStreamParser: Running Status + interleaved System Realtime (0xF8/0xFA/0xFC) mid-message and mid-SysEx" {
+    let parser: MidiStreamParser = MidiStreamParser.new()
+    // Wire stream:
+    // 0x90, 60, [0xF8 TimingClock], 100           -> TimingClock, NoteOn(ch0, 60, 100)
+    // [0xF8], 64, [0xFA Start], 90                -> TimingClock, Start, NoteOn(ch0, 64, 90) (Running Status intact!)
+    // 0xC2, [0xFC Stop], 7, 12                    -> Stop, ProgramChange(ch2, 7), ProgramChange(ch2, 12) (1-byte RS!)
+    // 0xF0, 0x7E, [0xF8], 0x7F, 0x09, [0xFE], 0x01, 0xF7 -> TimingClock, ActiveSensing, SysEx([7E,7F,09,01])
+    // 60, 100                                     -> IGNORED! (SysEx cancelled Running Status)
+    // 0xF6                                        -> TuneRequest (immediate, 0 data bytes)
+    let wire: [u8; 27] = [
+        0x90u8, 60u8, 0xF8u8, 100u8,
+        0xF8u8, 64u8, 0xFAu8, 90u8,
+        0xC2u8, 0xFCu8, 7u8, 12u8,
+        0xF0u8, 0x7Eu8, 0xF8u8, 0x7Fu8, 0x09u8, 0xFEu8, 0x01u8, 0xF7u8,
+        60u8, 100u8,
+        0xF6u8,
+        0xF2u8, 0x08u8, 0x01u8,
+        0xFFu8,
+    ]
+
+    // Feed byte-by-byte to prove chunking invariance
+    let events: Vec<LiveEvent> = Vec.new<LiveEvent>()
+    for b in wire {
+        parser.feed_byte_into(b, mut events)
+    }
+    parser.flush_into(mut events)
+
+    assert events.len() == 14u64
+    assert events[0u64] == .Realtime(.TimingClock)
+    assert events[1u64] == .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(100u8) } }
+    assert events[2u64] == .Realtime(.TimingClock)
+    assert events[3u64] == .Realtime(.Start)
+    assert events[4u64] == .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(64u8), vel: u7.new(90u8) } }
+    assert events[5u64] == .Realtime(.Stop)
+    assert events[6u64] == .Midi { channel: u4.new(2u8), message: .ProgramChange { program: u7.new(7u8) } }
+    assert events[7u64] == .Midi { channel: u4.new(2u8), message: .ProgramChange { program: u7.new(12u8) } }
+    assert events[8u64] == .Realtime(.TimingClock)
+    assert events[9u64] == .Realtime(.ActiveSensing)
+    assert events[10u64] == .Common(.SysEx([u7.new(0x7Eu8), u7.new(0x7Fu8), u7.new(0x09u8), u7.new(0x01u8)]))
+    assert events[11u64] == .Common(.TuneRequest)
+    assert events[12u64] == .Common(.SongPosition(u14.new(136u16)))
+    assert events[13u64] == .Realtime(.Reset)
+}
+
+test "MidiStreamParser: exact event sequence verification, chunking invariance, and SysEx cap" {
+    let wire: [u8; 27] = [
+        0x90u8, 60u8, 0xF8u8, 100u8,
+        0xF8u8, 64u8, 0xFAu8, 90u8,
+        0xC2u8, 0xFCu8, 7u8, 12u8,
+        0xF0u8, 0x7Eu8, 0xF8u8, 0x7Fu8, 0x09u8, 0xFEu8, 0x01u8, 0xF7u8,
+        60u8, 100u8,
+        0xF6u8,
+        0xF2u8, 0x08u8, 0x01u8,
+        0xFFu8,
+    ]
+    let p_one: MidiStreamParser = MidiStreamParser.new()
+    let all_at_once: Vec<LiveEvent> = p_one.feed(wire)
+    assert all_at_once.len() == 14u64
+    assert all_at_once[13u64] == .Realtime(.Reset)
+
+    // Compare byte-by-byte against all-at-once
+    let p_by1: MidiStreamParser = MidiStreamParser.new()
+    let by1: Vec<LiveEvent> = Vec.new<LiveEvent>()
+    for b in wire {
+        p_by1.feed_byte_into(b, mut by1)
+    }
+    p_by1.flush_into(mut by1)
+    assert by1 == all_at_once
+
+    // Running status accessor check
+    let p_rs: MidiStreamParser = MidiStreamParser.new()
+    assert p_rs.running_status() == .None
+    let _ = p_rs.feed([0x91u8, 60u8, 100u8])
+    assert p_rs.running_status() == .Some(0x91u8)
+    let _ = p_rs.feed([0xF8u8])
+    assert p_rs.running_status() == .Some(0x91u8)
+    let _ = p_rs.feed([0xF6u8])
+    assert p_rs.running_status() == .None
+
+    // SysEx buffer cap protection (drops overlong SysEx cleanly and resumes on next status)
+    let p_cap: MidiStreamParser = MidiStreamParser.with_max_sysex_len(3u64)
+    let cap_evs: Vec<LiveEvent> = p_cap.feed([0xF0u8, 1u8, 2u8, 3u8, 4u8, 0xF7u8, 0x90u8, 60u8, 100u8])
+    assert cap_evs.len() == 1u64
+    assert cap_evs[0u64] == .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(100u8) } }
+}
+
+test "TempoMap: 120 BPM -> 60 BPM -> 180 BPM exact timing, O(log N) lookup, roundtrip, and SMPTE" {
+    // 480 PPQN, Track 0 changes tempo:
+    // tick 0..480:    default 120 BPM (500_000 μs/beat) -> 500_000 μs
+    // tick 480..960:  60 BPM (1_000_000 μs/beat)        -> +1_000_000 = 1_500_000 μs
+    // tick 960..1440: 180 BPM (333_333 μs/beat)         -> +333_333   = 1_833_333 μs
+    let track0: Vec<TrackEvent> = [
+        TrackEvent { delta: u28.new(480u32), kind: .Meta(.Tempo(u24.new(1_000_000u32))) },
+        TrackEvent { delta: u28.new(480u32), kind: .Meta(.Tempo(u24.new(333_333u32))) },
+        TrackEvent { delta: u28.new(480u32), kind: .Meta(.EndOfTrack) },
+    ]
+    let smf: Smf = Smf {
+        header: Header.new(.Parallel, .Metrical(u15.new(480u16))),
+        tracks: [move track0],
+    }
+
+    let tm: TempoMap = TempoMap.from_smf(smf)
+    assert tm.points.len() == 3u64
+    assert tm.bpm_at(0u64) == 120.0
+    assert tm.bpm_at(479u64) == 120.0
+    assert tm.bpm_at(480u64) == 60.0
+    assert tm.bpm_at(959u64) == 60.0
+    assert abs_f64_lt(tm.bpm_at(960u64) - 180.0) < 0.001
+
+    assert tm.tick_to_micros(0u64) == 0u64
+    assert tm.tick_to_micros(240u64) == 250_000u64
+    assert tm.tick_to_micros(480u64) == 500_000u64
+    assert tm.tick_to_micros(720u64) == 1_000_000u64
+    assert tm.tick_to_micros(960u64) == 1_500_000u64
+    assert tm.tick_to_micros(1440u64) == 1_833_333u64
+    assert total_duration_micros(smf) == 1_833_333u64
+
+    // Exact roundtrip across all 3 tempo regions!
+    for tick in 0u64..=1440u64 {
+        let us: u64 = tm.tick_to_micros(tick)
+        assert tm.micros_to_tick(us) == tick
+    }
+
+    // SMPTE Timecode timing: 30fps x 100 subframes (3000 ticks/sec) & 29.97 drop-frame x 100
+    let smf_30: Smf = Smf.new(Header.new(.SingleTrack, .Timecode(.Fps30, 100u8)))
+    let tm_30: TempoMap = TempoMap.from_smf(smf_30)
+    assert tm_30.tick_to_micros(3000u64) == 1_000_000u64
+    assert tm_30.micros_to_tick(1_000_000u64) == 3000u64
+
+    let smf_29: Smf = Smf.new(Header.new(.SingleTrack, .Timecode(.Fps29, 100u8)))
+    let tm_29: TempoMap = TempoMap.from_smf(smf_29)
+    assert tm_29.tick_to_micros(3000u64) == 1_001_000u64
+    assert tm_29.micros_to_tick(1_001_000u64) == 3000u64
+}
+
+test "merge_tracks (deterministic multi-track sort) and extract_notes (NoteOff + NoteOn vel=0 + cross-tempo)" {
+    // Format 1, 480 PPQN:
+    // Track 0 (tempo conductor): 120 BPM at tick 0, 60 BPM at tick 480
+    // Track 1 (melody ch0): C4 at tick 0..480 (released via NoteOn vel=0), E4 at tick 240..720 (spans tempo change!, released via NoteOff vel=55)
+    // Track 2 (bass ch1): C3 at tick 0..960 (released via NoteOff vel=0), simultaneous with Track 1 at tick 0!
+    let t0: Vec<TrackEvent> = [
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Tempo(u24.new(500_000u32))) },
+        TrackEvent { delta: u28.new(480u32), kind: .Meta(.Tempo(u24.new(1_000_000u32))) },
+        TrackEvent { delta: u28.new(480u32), kind: .Meta(.EndOfTrack) },
+    ]
+    let t1: Vec<TrackEvent> = [
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(100u8) } } },
+        TrackEvent { delta: u28.new(240u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(64u8), vel: u7.new(90u8) } } },
+        TrackEvent { delta: u28.new(240u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(0u8) } } },
+        TrackEvent { delta: u28.new(240u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOff { key: u7.new(64u8), vel: u7.new(55u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.EndOfTrack) },
+    ]
+    let t2: Vec<TrackEvent> = [
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(1u8), message: .NoteOn { key: u7.new(48u8), vel: u7.new(80u8) } } },
+        TrackEvent { delta: u28.new(960u32), kind: .Midi { channel: u4.new(1u8), message: .NoteOff { key: u7.new(48u8), vel: u7.new(0u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.EndOfTrack) },
+    ]
+    let smf: Smf = Smf {
+        header: Header.new(.Parallel, .Metrical(u15.new(480u16))),
+        tracks: [move t0, move t1, move t2],
+    }
+
+    // Verify merge_tracks deterministic ordering: (abs_tick, track_index, seq_index)
+    let merged: Vec<TimedEvent> = merge_tracks(smf)
+    assert merged.len() == 11u64
+    // At tick 0: track 0 seq 0 (Tempo), track 1 seq 0 (C4 on), track 2 seq 0 (C3 on)
+    assert merged[0u64].abs_tick == 0u64 && merged[0u64].track_index == 0u64 && merged[0u64].seq_index == 0u64
+    assert merged[1u64].abs_tick == 0u64 && merged[1u64].track_index == 1u64 && merged[1u64].seq_index == 0u64
+    assert merged[2u64].abs_tick == 0u64 && merged[2u64].track_index == 2u64 && merged[2u64].seq_index == 0u64
+    // At tick 240: track 1 seq 1 (E4 on) at 250_000 μs
+    assert merged[3u64].abs_tick == 240u64 && merged[3u64].time_micros == 250_000u64
+    // At tick 480: track 0 seq 1 (Tempo 60 BPM), then track 1 seq 2 (C4 off) both at 500_000 μs
+    assert merged[4u64].abs_tick == 480u64 && merged[4u64].track_index == 0u64 && merged[4u64].time_micros == 500_000u64
+    assert merged[5u64].abs_tick == 480u64 && merged[5u64].track_index == 1u64 && merged[5u64].time_micros == 500_000u64
+    // At tick 720: track 1 seq 3 (E4 off) at 1_000_000 μs
+    assert merged[6u64].abs_tick == 720u64 && merged[6u64].time_micros == 1_000_000u64
+
+    // Verify extract_notes
+    let notes: Vec<NoteSpan> = extract_notes(smf)
+    assert notes.len() == 3u64
+    // Sorted by (start_tick, end_tick, channel, key, track_index):
+    // 0: C4 (0..480, 0..500_000 μs, released via NoteOn vel=0)
+    assert notes[0u64].channel == u4.new(0u8)
+    assert notes[0u64].key == u7.new(60u8)
+    assert notes[0u64].velocity == u7.new(100u8)
+    assert notes[0u64].release_velocity == u7.new(0u8)
+    assert notes[0u64].start_tick == 0u64 && notes[0u64].end_tick == 480u64
+    assert notes[0u64].start_micros == 0u64 && notes[0u64].end_micros == 500_000u64
+
+    // 1: C3 (0..960, 0..1_500_000 μs)
+    assert notes[1u64].channel == u4.new(1u8)
+    assert notes[1u64].key == u7.new(48u8)
+    assert notes[1u64].velocity == u7.new(80u8)
+    assert notes[1u64].start_tick == 0u64 && notes[1u64].end_tick == 960u64
+    assert notes[1u64].start_micros == 0u64 && notes[1u64].end_micros == 1_500_000u64
+
+    // 2: E4 (240..720, 250_000..1_000_000 μs — spans 120->60 BPM change, NoteOff vel=55)
+    assert notes[2u64].channel == u4.new(0u8)
+    assert notes[2u64].key == u7.new(64u8)
+    assert notes[2u64].velocity == u7.new(90u8)
+    assert notes[2u64].release_velocity == u7.new(55u8)
+    assert notes[2u64].start_tick == 240u64 && notes[2u64].end_tick == 720u64
+    assert notes[2u64].start_micros == 250_000u64 && notes[2u64].end_micros == 1_000_000u64
+}
+
+test "TempoMap: 64-segment binary search + same-tick tempo override + overlapping FIFO notes" {
+    // Build 64 tempo segments (each 100 ticks long at 100 PPQN):
+    // Segment k has tempo (400_000 + k * 10_000) μs/quarter -> exactly (400_000 + k * 10_000) μs per 100 ticks!
+    let evs: Vec<TrackEvent> = Vec.new<TrackEvent>()
+    let expected_starts: Vec<u64> = Vec.with_capacity<u64>(65u64)
+    let cum_us: u64 = 0u64
+    for k in 0u64..64u64 {
+        expected_starts.push(cum_us)
+        let tempo: u32 = (400_000u64 + k * 10_000u64).to_u32()
+        let delta: u32 = if k == 0u64 { 0u32 } else { 100u32 }
+        evs.push(TrackEvent { delta: u28.new(delta), kind: .Meta(.Tempo(u24.new(tempo))) })
+        cum_us += tempo.to_u64()
+    }
+    expected_starts.push(cum_us)
+    evs.push(TrackEvent { delta: u28.new(100u32), kind: .Meta(.EndOfTrack) })
+
+    // Add duplicate same-tick override at tick 0 on Track 1? No, test exact 64-segment table first
+    let smf: Smf = Smf {
+        header: Header.new(.SingleTrack, .Metrical(u15.new(100u16))),
+        tracks: [move evs],
+    }
+    let tm: TempoMap = TempoMap.from_smf(smf)
+    assert tm.points.len() == 64u64
+    assert total_duration_micros(smf) == cum_us
+    for k in 0u64..=64u64 {
+        let tick: u64 = k * 100u64
+        assert tm.tick_to_micros(tick) == expected_starts[k]
+        assert tm.micros_to_tick(expected_starts[k]) == tick
+    }
+
+    // Same-tick override + FIFO overlapping same-key notes + unclosed dangling note
+    let t_a: Vec<TrackEvent> = [
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Tempo(u24.new(500_000u32))) },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.Tempo(u24.new(250_000u32))) }, // 240 BPM wins!
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(100u8) } } },
+        TrackEvent { delta: u28.new(100u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(80u8) } } },
+        TrackEvent { delta: u28.new(100u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOff { key: u7.new(60u8), vel: u7.new(10u8) } } },
+        TrackEvent { delta: u28.new(200u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(0u8) } } },
+        // Unclosed note (should not appear in paired spans)
+        TrackEvent { delta: u28.new(0u32), kind: .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(72u8), vel: u7.new(90u8) } } },
+        TrackEvent { delta: u28.new(0u32), kind: .Meta(.EndOfTrack) },
+    ]
+    let smf_ov: Smf = Smf {
+        header: Header.new(.SingleTrack, .Metrical(u15.new(100u16))),
+        tracks: [move t_a],
+    }
+    let tm_ov: TempoMap = TempoMap.from_smf(smf_ov)
+    assert tm_ov.bpm_at(0u64) == 240.0
+    let notes: Vec<NoteSpan> = extract_notes(smf_ov)
+    assert notes.len() == 2u64
+    // FIFO: first NoteOn (tick 0, vel 100) paired with first NoteOff (tick 200, rel 10)
+    assert notes[0u64].start_tick == 0u64 && notes[0u64].end_tick == 200u64 && notes[0u64].velocity == u7.new(100u8) && notes[0u64].release_velocity == u7.new(10u8)
+    // FIFO: second NoteOn (tick 100, vel 80) paired with second NoteOff (tick 400, rel 0)
+    assert notes[1u64].start_tick == 100u64 && notes[1u64].end_tick == 400u64 && notes[1u64].velocity == u7.new(80u8) && notes[1u64].release_velocity == u7.new(0u8)
+}
+
+test "MidiStreamParser: unterminated SysEx closed by Channel status or flush, stray EOX, and live RS encoding" {
+    // Unterminated SysEx closed by NoteOn status 0x90
+    let p: MidiStreamParser = MidiStreamParser.new()
+    let evs1: Vec<LiveEvent> = p.feed([0xF0u8, 0x01u8, 0x02u8, 0x90u8, 60u8, 100u8])
+    assert evs1.len() == 2u64
+    assert evs1[0u64] == .Common(.SysEx([u7.new(1u8), u7.new(2u8)]))
+    assert evs1[1u64] == .Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(100u8) } }
+
+    // Stray 0xF7 cancels running status and emits nothing
+    let evs_eox: Vec<LiveEvent> = p.feed([0xF7u8, 64u8, 90u8])
+    assert evs_eox.is_empty()
+    assert p.running_status() == .None
+
+    // Unterminated SysEx closed by flush()
+    let evs_open: Vec<LiveEvent> = p.feed([0xF0u8, 0x7Eu8, 0x7Fu8])
+    assert evs_open.is_empty()
+    let flushed: Vec<LiveEvent> = p.flush()
+    assert flushed == [.Common(.SysEx([u7.new(0x7Eu8), u7.new(0x7Fu8)]))]
+
+    // encode_live_event_with_running_status: Realtime preserves RS, Common clears RS
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rs: Option<u8> = .None
+    encode_live_event_with_running_status(.Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(60u8), vel: u7.new(100u8) } }, mut rs, mut out)
+    encode_live_event_with_running_status(.Realtime(.TimingClock), mut rs, mut out)
+    encode_live_event_with_running_status(.Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(64u8), vel: u7.new(100u8) } }, mut rs, mut out)
+    encode_live_event_with_running_status(.Common(.TuneRequest), mut rs, mut out)
+    encode_live_event_with_running_status(.Midi { channel: u4.new(0u8), message: .NoteOn { key: u7.new(67u8), vel: u7.new(100u8) } }, mut rs, mut out)
+    assert out.view_of() == [0x90u8, 60u8, 100u8, 0xF8u8, 64u8, 100u8, 0xF6u8, 0x90u8, 67u8, 100u8]
+}

@@ -1,0 +1,587 @@
+/// MIDI Channel Voice messages, all 18 official SMF 1.0 Meta-Events (+ Unknown),
+/// TrackEventKind, and TrackEvent wire decoders & encoders.
+namespace midly
+
+/// Channel Voice MIDI message (`0x80..=0xEF`), without channel nibble.
+@derive(Copy, Eq, Hash, Show)
+pub enum MidiMessage {
+    /// Stop playing a key (`0x8n key vel`).
+    NoteOff { pub key: u7, pub vel: u7 },
+    /// Start playing a key (`0x9n key vel`; `vel == 0` conventionally acts as `NoteOff`).
+    NoteOn { pub key: u7, pub vel: u7 },
+    /// Polyphonic key pressure (`0xAn key vel`).
+    Aftertouch { pub key: u7, pub vel: u7 },
+    /// Control Change (`0xBn controller value`).
+    Controller { pub controller: u7, pub value: u7 },
+    /// Program / instrument change (`0xCn program`).
+    ProgramChange { pub program: u7 },
+    /// Channel pressure (`0xDn vel`).
+    ChannelAftertouch { pub vel: u7 },
+    /// Channel pitch bend (`0xEn lsb msb`).
+    PitchBend { pub bend: PitchBend },
+}
+
+/// Expected number of 7-bit data bytes (`1` or `2`) for a Channel Voice status (`0x80..=0xEF`), or `0` otherwise.
+pub fn MidiMessage.data_len_for_status(status: u8) -> u64 {
+    let hi: u8 = status >> 4u8
+    match hi {
+        0x8u8 => 2u64,
+        0x9u8 => 2u64,
+        0xAu8 => 2u64,
+        0xBu8 => 2u64,
+        0xCu8 => 1u64,
+        0xDu8 => 1u64,
+        0xEu8 => 2u64,
+        _ => 0u64,
+    }
+}
+
+/// High status nibble (`0x8..=0xE`) for a `MidiMessage`.
+pub fn MidiMessage.status_nibble(m: MidiMessage) -> u8 {
+    match m {
+        .NoteOff { .. } => 0x8u8,
+        .NoteOn { .. } => 0x9u8,
+        .Aftertouch { .. } => 0xAu8,
+        .Controller { .. } => 0xBu8,
+        .ProgramChange { .. } => 0xCu8,
+        .ChannelAftertouch { .. } => 0xDu8,
+        .PitchBend { .. } => 0xEu8,
+    }
+}
+
+/// Status byte (`(status_nibble << 4) | channel`) for a channel and message.
+pub fn MidiMessage.status_byte(m: MidiMessage, channel: u4) -> u8 {
+    (m.status_nibble() << 4u8) | channel.as_int()
+}
+
+/// Construct `(channel, MidiMessage)` from a validated status (`0x80..=0xEF`) and up to 2 `u7` data bytes.
+pub fn MidiMessage.from_status_and_data(status: u8, d0: u7, d1: u7) -> (u4, MidiMessage) fails { MidiError } {
+    let ch: u4 = u4.new(status)
+    let hi: u8 = status >> 4u8
+    let msg: MidiMessage = match hi {
+        0x8u8 => .NoteOff { key: d0, vel: d1 },
+        0x9u8 => .NoteOn { key: d0, vel: d1 },
+        0xAu8 => .Aftertouch { key: d0, vel: d1 },
+        0xBu8 => .Controller { controller: d0, value: d1 },
+        0xCu8 => .ProgramChange { program: d0 },
+        0xDu8 => .ChannelAftertouch { vel: d0 },
+        0xEu8 => .PitchBend { bend: PitchBend { raw: u14.from_lsb_msb(d0, d1) } },
+        _ => fail .InvalidStatus { byte: status, at: 0u64 },
+    }
+    (ch, msg)
+}
+
+/// Append the 1 or 2 data bytes of a `MidiMessage` (without status byte) to `out`.
+pub fn MidiMessage.write_data_into(m: MidiMessage, mut out: std.bytes.Bytes) {
+    match m {
+        .NoteOff { key, vel } => {
+            out.push_byte(key.as_int())
+            out.push_byte(vel.as_int())
+        }
+        .NoteOn { key, vel } => {
+            out.push_byte(key.as_int())
+            out.push_byte(vel.as_int())
+        }
+        .Aftertouch { key, vel } => {
+            out.push_byte(key.as_int())
+            out.push_byte(vel.as_int())
+        }
+        .Controller { controller, value } => {
+            out.push_byte(controller.as_int())
+            out.push_byte(value.as_int())
+        }
+        .ProgramChange { program } => {
+            out.push_byte(program.as_int())
+        }
+        .ChannelAftertouch { vel } => {
+            out.push_byte(vel.as_int())
+        }
+        .PitchBend { bend } => {
+            out.push_byte(bend.raw.lsb().as_int())
+            out.push_byte(bend.raw.msb().as_int())
+        }
+    }
+}
+
+/// All 18 official SMF 1.0 Meta-Events plus `Unknown` for forward compatibility.
+@derive(Eq, Hash, Show)
+pub enum MetaMessage {
+    /// `0x00`: Sequence / Track Number (`None` if empty in Format 2, else 16-bit big-endian).
+    TrackNumber(Option<u16>),
+    /// `0x01`: General text event.
+    Text(Vec<u8>),
+    /// `0x02`: Copyright notice.
+    Copyright(Vec<u8>),
+    /// `0x03`: Sequence or track name.
+    TrackName(Vec<u8>),
+    /// `0x04`: Instrument name.
+    InstrumentName(Vec<u8>),
+    /// `0x05`: Lyric syllable/text.
+    Lyric(Vec<u8>),
+    /// `0x06`: Marker text.
+    Marker(Vec<u8>),
+    /// `0x07`: Cue point description.
+    CuePoint(Vec<u8>),
+    /// `0x08`: Program (patch) name (RP-019).
+    ProgramName(Vec<u8>),
+    /// `0x09`: Device (port) name (RP-019).
+    DeviceName(Vec<u8>),
+    /// `0x20`: MIDI Channel Prefix (`0..=15`).
+    MidiChannel(u4),
+    /// `0x21`: MIDI Port Prefix (`0..=127`).
+    MidiPort(u7),
+    /// `0x2F`: Mandatory End of Track marker.
+    EndOfTrack,
+    /// `0x51`: Set Tempo in microseconds per quarter note (`u24`).
+    Tempo(u24),
+    /// `0x54`: SMPTE Offset (`hour`, `minute`, `second`, `frame`, `subframe`, `fps`).
+    SmpteOffset(SmpteTime),
+    /// `0x58`: Time Signature `(numerator, denominator_pow2, clocks_per_click, thirty_seconds_per_quarter)`.
+    TimeSignature(u8, u8, u8, u8),
+    /// `0x59`: Key Signature `(sharps_flats: i8, is_minor: bool)` where `< 0` is flats and `> 0` is sharps.
+    KeySignature(i8, bool),
+    /// `0x7F`: Sequencer-specific arbitrary data.
+    SequencerSpecific(Vec<u8>),
+    /// Any unrecognized meta type byte (or malformed payload in lenient mode).
+    Unknown(u8, Vec<u8>),
+}
+
+priv fn copy_slice_to_vec(bytes: [u8], from: u64, to: u64) -> Vec<u8> {
+    let len: u64 = to - from
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in from..to {
+        out.push(bytes[i])
+    }
+    out
+}
+
+priv fn write_varlen_payload(mut out: std.bytes.Bytes, data: [u8]) fails { MidiError } {
+    let len: u64 = data.len()
+    if len > 0x0FFF_FFFFu64 {
+        fail .SliceTooLarge { size: len }
+    }
+    write_vlq(mut out, u28.new(len.to_u32()))
+    out.push_bytes(data)
+}
+
+/// Encode a `MetaMessage` (type byte + VLQ length + payload, excluding the leading `0xFF`) into `out`.
+pub fn MetaMessage.write_into(m: MetaMessage, mut out: std.bytes.Bytes) fails { MidiError } {
+    match m {
+        .TrackNumber(opt) => {
+            out.push_byte(0x00u8)
+            match opt {
+                .None => {
+                    out.push_byte(0u8)
+                }
+                .Some(n) => {
+                    out.push_byte(2u8)
+                    out.push_u16_be(n)
+                }
+            }
+        }
+        .Text(data) => {
+            out.push_byte(0x01u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .Copyright(data) => {
+            out.push_byte(0x02u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .TrackName(data) => {
+            out.push_byte(0x03u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .InstrumentName(data) => {
+            out.push_byte(0x04u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .Lyric(data) => {
+            out.push_byte(0x05u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .Marker(data) => {
+            out.push_byte(0x06u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .CuePoint(data) => {
+            out.push_byte(0x07u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .ProgramName(data) => {
+            out.push_byte(0x08u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .DeviceName(data) => {
+            out.push_byte(0x09u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .MidiChannel(ch) => {
+            out.push_byte(0x20u8)
+            out.push_byte(1u8)
+            out.push_byte(ch.as_int())
+        }
+        .MidiPort(port) => {
+            out.push_byte(0x21u8)
+            out.push_byte(1u8)
+            out.push_byte(port.as_int())
+        }
+        .EndOfTrack => {
+            out.push_byte(0x2Fu8)
+            out.push_byte(0u8)
+        }
+        .Tempo(us) => {
+            out.push_byte(0x51u8)
+            out.push_byte(3u8)
+            out.push_u24_be(us.as_int())
+        }
+        .SmpteOffset(smpte) => {
+            out.push_byte(0x54u8)
+            out.push_byte(5u8)
+            let enc: [u8; 5] = smpte.encode()
+            for b in enc {
+                out.push_byte(b)
+            }
+        }
+        .TimeSignature(num, den_pow2, clocks, thirty_seconds) => {
+            out.push_byte(0x58u8)
+            out.push_byte(4u8)
+            out.push_byte(num)
+            out.push_byte(den_pow2)
+            out.push_byte(clocks)
+            out.push_byte(thirty_seconds)
+        }
+        .KeySignature(sharps_flats, is_minor) => {
+            out.push_byte(0x59u8)
+            out.push_byte(2u8)
+            out.push_byte(sharps_flats.to_u8())
+            out.push_byte(if is_minor { 1u8 } else { 0u8 })
+        }
+        .SequencerSpecific(data) => {
+            out.push_byte(0x7Fu8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .Unknown(kind, data) => {
+            out.push_byte(kind)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+    }
+}
+
+/// Decode a `MetaMessage` starting at `at` (the meta type byte immediately after `0xFF`) within `bytes[..limit]`.
+/// Returns `(meta, next_offset)`.
+priv fn parse_meta_at(bytes: [u8], at: u64, limit: u64, strict: bool) -> (MetaMessage, u64) fails { MidiError } {
+    if at >= limit {
+        fail .UnexpectedEof { at }
+    }
+    let kind: u8 = bytes[at]
+    let len_res: VlqRead = if strict {
+        read_vlq(bytes[0u64..limit], at + 1u64)?
+    } else {
+        read_vlq_lenient(bytes[0u64..limit], at + 1u64)?
+    }
+    let payload_start: u64 = at + 1u64 + len_res.bytes_read
+    let declared_len: u64 = len_res.value.as_int().to_u64()
+    let avail: u64 = limit - payload_start
+    if declared_len > avail && strict {
+        fail .UnexpectedEof { at: payload_start }
+    }
+    let payload_len: u64 = if declared_len <= avail { declared_len } else { avail }
+    let payload_end: u64 = payload_start + payload_len
+
+    let meta: MetaMessage = match kind {
+        0x00u8 => {
+            if payload_len == 0u64 {
+                .TrackNumber(.None)
+            } else if payload_len == 2u64 || (!strict && payload_len >= 2u64) {
+                .TrackNumber(.Some(std.bytes.load_u16_be(bytes, payload_start)))
+            } else if strict {
+                fail .InvalidMetaEvent { kind, at }
+            } else {
+                .TrackNumber(.None)
+            }
+        }
+        0x01u8 => .Text(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x02u8 => .Copyright(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x03u8 => .TrackName(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x04u8 => .InstrumentName(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x05u8 => .Lyric(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x06u8 => .Marker(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x07u8 => .CuePoint(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x08u8 => .ProgramName(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x09u8 => .DeviceName(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x20u8 => {
+            if payload_len == 1u64 || (!strict && payload_len >= 1u64) {
+                let raw_ch: u8 = bytes[payload_start]
+                if strict && raw_ch > 15u8 {
+                    fail .InvalidMetaEvent { kind, at }
+                }
+                .MidiChannel(u4.new(raw_ch))
+            } else if strict {
+                fail .InvalidMetaEvent { kind, at }
+            } else {
+                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+            }
+        }
+        0x21u8 => {
+            if payload_len == 1u64 || (!strict && payload_len >= 1u64) {
+                let raw_port: u8 = bytes[payload_start]
+                if strict && raw_port > 127u8 {
+                    fail .InvalidMetaEvent { kind, at }
+                }
+                .MidiPort(u7.new(raw_port))
+            } else if strict {
+                fail .InvalidMetaEvent { kind, at }
+            } else {
+                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+            }
+        }
+        0x2Fu8 => {
+            if strict && payload_len != 0u64 {
+                fail .InvalidMetaEvent { kind, at }
+            }
+            .EndOfTrack
+        }
+        0x51u8 => {
+            if payload_len == 3u64 || (!strict && payload_len >= 3u64) {
+                let us: u32 = std.bytes.load_u24_be(bytes, payload_start)
+                .Tempo(u24.new(us))
+            } else if strict {
+                fail .InvalidMetaEvent { kind, at }
+            } else {
+                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+            }
+        }
+        0x54u8 => {
+            if payload_len == 5u64 || (!strict && payload_len >= 5u64) {
+                let parsed: Result<SmpteTime, MidiError> = try SmpteTime.from_bytes(bytes, payload_start)
+                match parsed {
+                    .Ok(smpte) => .SmpteOffset(smpte),
+                    .Err(err) => {
+                        if strict {
+                            fail err
+                        }
+                        .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+                    }
+                }
+            } else if strict {
+                fail .InvalidMetaEvent { kind, at }
+            } else {
+                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+            }
+        }
+        0x58u8 => {
+            if payload_len == 4u64 || (!strict && payload_len >= 4u64) {
+                .TimeSignature(
+                    bytes[payload_start],
+                    bytes[payload_start + 1u64],
+                    bytes[payload_start + 2u64],
+                    bytes[payload_start + 3u64],
+                )
+            } else if strict {
+                fail .InvalidMetaEvent { kind, at }
+            } else {
+                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+            }
+        }
+        0x59u8 => {
+            if payload_len == 2u64 || (!strict && payload_len >= 2u64) {
+                .KeySignature(bytes[payload_start].to_i8(), bytes[payload_start + 1u64] != 0u8)
+            } else if strict {
+                fail .InvalidMetaEvent { kind, at }
+            } else {
+                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+            }
+        }
+        0x7Fu8 => .SequencerSpecific(copy_slice_to_vec(bytes, payload_start, payload_end)),
+        _ => .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end)),
+    }
+    (move meta, payload_end)
+}
+
+/// Kind of event stored inside an SMF `MTrk` chunk.
+@derive(Eq, Hash, Show)
+pub enum TrackEventKind {
+    /// Channel Voice MIDI message (`0x80..=0xEF`).
+    Midi { pub channel: u4, pub message: MidiMessage },
+    /// System Exclusive event (`0xF0 <len> <bytes...>`). Does not include the leading `0xF0`.
+    SysEx(Vec<u8>),
+    /// Escape / SysEx continuation event (`0xF7 <len> <bytes...>`).
+    Escape(Vec<u8>),
+    /// Meta-event (`0xFF <type> <len> <bytes...>`).
+    Meta(MetaMessage),
+}
+
+/// Lossily convert a `TrackEventKind` into a `LiveEvent` when representable on the live MIDI wire.
+/// Channel messages and complete single-packet SysEx messages (ending in `0xF7` with 7-bit body) convert;
+/// Meta messages, escapes, and fragmented SysEx return `.None`.
+pub fn TrackEventKind.as_live_event(k: TrackEventKind) -> Option<LiveEvent> {
+    match k {
+        .Midi { channel, message } => .Some(.Midi { channel, message }),
+        .SysEx(data) => {
+            let n: u64 = data.len()
+            if n == 0u64 || data[n - 1u64] != 0xF7u8 {
+                return .None
+            }
+            let body_len: u64 = n - 1u64
+            let body: Vec<u7> = Vec.with_capacity<u7>(body_len)
+            for i in 0u64..body_len {
+                let b: u8 = data[i]
+                let .Some(v7) = u7.check(b) else {
+                    return .None
+                }
+                body.push(v7)
+            }
+            .Some(.Common(.SysEx(move body)))
+        }
+        .Escape(_) => .None,
+        .Meta(_) => .None,
+    }
+}
+
+/// A single SMF track event consisting of a VLQ delta time (in ticks) and event payload.
+@derive(Eq, Hash, Show)
+pub struct TrackEvent {
+    /// MIDI ticks elapsed since the previous event in this track.
+    pub delta: u28,
+    /// Event payload.
+    pub kind: TrackEventKind,
+}
+
+/// Decode one `TrackEvent` from `bytes[at..limit]`, updating `running_status`.
+/// Returns `(event, next_offset)`.
+priv fn parse_track_event_at(
+    bytes: [u8],
+    at: u64,
+    limit: u64,
+    mut running_status: Option<u8>,
+    strict: bool,
+) -> (TrackEvent, u64) fails { MidiError } {
+    let delta_res: VlqRead = if strict {
+        read_vlq(bytes[0u64..limit], at)?
+    } else {
+        read_vlq_lenient(bytes[0u64..limit], at)?
+    }
+    let pos: u64 = at + delta_res.bytes_read
+    if pos >= limit {
+        fail .UnexpectedEof { at: pos }
+    }
+    let first: u8 = bytes[pos]
+    let status: u8 = if first < 0x80u8 {
+        let .Some(rs) = running_status else {
+            fail .InvalidStatus { byte: first, at: pos }
+        }
+        rs
+    } else {
+        pos += 1u64
+        first
+    }
+
+    if status >= 0x80u8 && status <= 0xEFu8 {
+        running_status = .Some(status)
+        let dlen: u64 = MidiMessage.data_len_for_status(status)
+        if limit - pos < dlen {
+            fail .UnexpectedEof { at: pos }
+        }
+        let b0: u8 = bytes[pos]
+        if b0 >= 0x80u8 {
+            fail .InvalidDataByte { byte: b0, at: pos }
+        }
+        let d0: u7 = u7.new(b0)
+        let d1: u7 = if dlen == 2u64 {
+            let b1: u8 = bytes[pos + 1u64]
+            if b1 >= 0x80u8 {
+                fail .InvalidDataByte { byte: b1, at: pos + 1u64 }
+            }
+            u7.new(b1)
+        } else {
+            u7.new(0u8)
+        }
+        let pair: (u4, MidiMessage) = MidiMessage.from_status_and_data(status, d0, d1)?
+        let ev: TrackEvent = TrackEvent {
+            delta: delta_res.value,
+            kind: .Midi { channel: pair.0, message: pair.1 },
+        }
+        return (move ev, pos + dlen)
+    }
+
+    if status == 0xFFu8 {
+        running_status = .None
+        let meta_res: (MetaMessage, u64) = parse_meta_at(bytes, pos, limit, strict)?
+        let ev: TrackEvent = TrackEvent {
+            delta: delta_res.value,
+            kind: .Meta(move meta_res.0),
+        }
+        return (move ev, meta_res.1)
+    }
+
+    if status == 0xF0u8 || status == 0xF7u8 {
+        running_status = .None
+        let len_res: VlqRead = if strict {
+            read_vlq(bytes[0u64..limit], pos)?
+        } else {
+            read_vlq_lenient(bytes[0u64..limit], pos)?
+        }
+        let data_start: u64 = pos + len_res.bytes_read
+        let declared_len: u64 = len_res.value.as_int().to_u64()
+        let avail: u64 = limit - data_start
+        if declared_len > avail && strict {
+            fail .UnexpectedEof { at: data_start }
+        }
+        let actual_len: u64 = if declared_len <= avail { declared_len } else { avail }
+        let payload: Vec<u8> = copy_slice_to_vec(bytes, data_start, data_start + actual_len)
+        let kind: TrackEventKind = if status == 0xF0u8 {
+            .SysEx(move payload)
+        } else {
+            .Escape(move payload)
+        }
+        let ev: TrackEvent = TrackEvent {
+            delta: delta_res.value,
+            kind: move kind,
+        }
+        return (move ev, data_start + actual_len)
+    }
+
+    // 0xF1..=0xF6 (System Common) and 0xF8..=0xFE (System Realtime) are disallowed in SMF tracks
+    fail .InvalidStatus { byte: status, at: pos }
+}
+
+/// Encode a single `TrackEvent` into `out`.
+/// When `use_running_status` is `true`, consecutive MIDI events sharing a status byte omit it.
+priv fn write_track_event_into(
+    ev: TrackEvent,
+    mut running_status: Option<u8>,
+    use_running_status: bool,
+    mut out: std.bytes.Bytes,
+) fails { MidiError } {
+    write_vlq(mut out, ev.delta)
+    match ev.kind {
+        .Midi { channel, message } => {
+            let status: u8 = message.status_byte(channel)
+            if use_running_status {
+                if running_status != .Some(status) {
+                    out.push_byte(status)
+                    running_status = .Some(status)
+                }
+            } else {
+                out.push_byte(status)
+                running_status = .None
+            }
+            message.write_data_into(mut out)
+        }
+        .SysEx(data) => {
+            running_status = .None
+            out.push_byte(0xF0u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .Escape(data) => {
+            running_status = .None
+            out.push_byte(0xF7u8)
+            write_varlen_payload(mut out, data.view_of())?
+        }
+        .Meta(meta) => {
+            running_status = .None
+            out.push_byte(0xFFu8)
+            meta.write_into(mut out)?
+        }
+    }
+}

@@ -1,0 +1,483 @@
+/// Live MIDI 1.0 wire protocol: `LiveEvent`, `SystemCommon`, `SystemRealtime`,
+/// `MtcQuarterFrameMessage`, packet parser/encoder, and stateful `MidiStreamParser`
+/// supporting Running Status and interleaved System Realtime messages per MIDI 1.0 spec.
+namespace midly
+
+/// Field selector for MIDI Time Code (MTC) Quarter Frame messages (`0xF1`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MtcQuarterFrameMessage {
+    /// `0`: Low nibble of frames count.
+    FramesLow,
+    /// `1`: High nibble of frames count.
+    FramesHigh,
+    /// `2`: Low nibble of seconds count.
+    SecondsLow,
+    /// `3`: High nibble of seconds count.
+    SecondsHigh,
+    /// `4`: Low nibble of minutes count.
+    MinutesLow,
+    /// `5`: High nibble of minutes count.
+    MinutesHigh,
+    /// `6`: Low nibble of hours count.
+    HoursLow,
+    /// `7`: High nibble of hours count (and SMPTE rate bits).
+    HoursHigh,
+}
+
+/// Decode a 3-bit MTC Quarter Frame message type code (`0..=7`).
+pub fn MtcQuarterFrameMessage.from_code(code: u8) -> Option<MtcQuarterFrameMessage> {
+    match code {
+        0u8 => .Some(.FramesLow),
+        1u8 => .Some(.FramesHigh),
+        2u8 => .Some(.SecondsLow),
+        3u8 => .Some(.SecondsHigh),
+        4u8 => .Some(.MinutesLow),
+        5u8 => .Some(.MinutesHigh),
+        6u8 => .Some(.HoursLow),
+        7u8 => .Some(.HoursHigh),
+        _ => .None,
+    }
+}
+
+/// Encode an `MtcQuarterFrameMessage` to its 3-bit wire code (`0..=7`).
+pub fn MtcQuarterFrameMessage.as_code(m: MtcQuarterFrameMessage) -> u8 {
+    match m {
+        .FramesLow => 0u8,
+        .FramesHigh => 1u8,
+        .SecondsLow => 2u8,
+        .SecondsHigh => 3u8,
+        .MinutesLow => 4u8,
+        .MinutesHigh => 5u8,
+        .HoursLow => 6u8,
+        .HoursHigh => 7u8,
+    }
+}
+
+/// MIDI 1.0 System Common messages (`0xF0..=0xF6`).
+@derive(Eq, Hash, Show)
+pub enum SystemCommon {
+    /// `0xF0 ... 0xF7`: System Exclusive payload (7-bit bytes excluding `0xF0` and `0xF7`).
+    SysEx(Vec<u7>),
+    /// `0xF1`: MIDI Time Code Quarter Frame `(message_type, nibble_value)`.
+    MidiTimeCodeQuarterFrame(MtcQuarterFrameMessage, u4),
+    /// `0xF2`: Song Position Pointer in 14-bit MIDI beats (6 clocks each).
+    SongPosition(u14),
+    /// `0xF3`: Song Select index (`0..=127`).
+    SongSelect(u7),
+    /// `0xF6`: Tune Request.
+    TuneRequest,
+    /// Undefined System Common message (`0xF4`, `0xF5`, or truncated `0xF1..=0xF3`).
+    Undefined(u8, Vec<u7>),
+}
+
+/// MIDI 1.0 single-byte System Realtime messages (`0xF8..=0xFF`).
+/// May be interleaved anywhere in a live byte stream without altering Running Status.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SystemRealtime {
+    /// `0xF8`: Timing Clock (24 pulses per quarter note).
+    TimingClock,
+    /// `0xFA`: Start sequence from beginning.
+    Start,
+    /// `0xFB`: Continue sequence from current position.
+    Continue,
+    /// `0xFC`: Stop sequence.
+    Stop,
+    /// `0xFE`: Active Sensing keepalive.
+    ActiveSensing,
+    /// `0xFF`: System Reset.
+    Reset,
+    /// Undefined realtime byte (`0xF9`, `0xFD`, etc.).
+    Undefined(u8),
+}
+
+/// Decode a System Realtime status byte (`0xF8..=0xFF`).
+pub fn SystemRealtime.from_byte(status: u8) -> SystemRealtime {
+    match status {
+        0xF8u8 => .TimingClock,
+        0xFAu8 => .Start,
+        0xFBu8 => .Continue,
+        0xFCu8 => .Stop,
+        0xFEu8 => .ActiveSensing,
+        0xFFu8 => .Reset,
+        _ => .Undefined(status),
+    }
+}
+
+/// Encode a `SystemRealtime` message to its single wire byte (`0xF8..=0xFF`).
+pub fn SystemRealtime.to_byte(rt: SystemRealtime) -> u8 {
+    match rt {
+        .TimingClock => 0xF8u8,
+        .Start => 0xFAu8,
+        .Continue => 0xFBu8,
+        .Stop => 0xFCu8,
+        .ActiveSensing => 0xFEu8,
+        .Reset => 0xFFu8,
+        .Undefined(b) => b,
+    }
+}
+
+/// A real-time MIDI 1.0 wire message (`Channel Voice`, `System Common`, or `System Realtime`).
+@derive(Eq, Hash, Show)
+pub enum LiveEvent {
+    /// Channel Voice MIDI message (`0x80..=0xEF`).
+    Midi { pub channel: u4, pub message: MidiMessage },
+    /// System Common message (`0xF0..=0xF6`).
+    Common(SystemCommon),
+    /// Single-byte System Realtime message (`0xF8..=0xFF`).
+    Realtime(SystemRealtime),
+}
+
+priv fn decode_live_from_parts(status: u8, data: [u7]) -> LiveEvent fails { MidiError } {
+    if status >= 0x80u8 && status <= 0xEFu8 {
+        let need: u64 = MidiMessage.data_len_for_status(status)
+        if data.len() < need {
+            fail .UnexpectedEof { at: data.len() }
+        }
+        let d0: u7 = data[0u64]
+        let d1: u7 = if need == 2u64 { data[1u64] } else { u7.new(0u8) }
+        let pair: (u4, MidiMessage) = MidiMessage.from_status_and_data(status, d0, d1)?
+        return .Midi { channel: pair.0, message: pair.1 }
+    }
+    if status >= 0xF8u8 {
+        return .Realtime(SystemRealtime.from_byte(status))
+    }
+    if status == 0xF0u8 {
+        let copy: Vec<u7> = Vec.with_capacity<u7>(data.len())
+        for b in data {
+            copy.push(b)
+        }
+        return .Common(.SysEx(move copy))
+    }
+    if status == 0xF1u8 {
+        if data.len() >= 1u64 {
+            let b0: u8 = data[0u64].as_int()
+            let .Some(mtc_kind) = MtcQuarterFrameMessage.from_code((b0 >> 4u8) & 0x07u8) else {
+                fail .InvalidDataByte { byte: b0, at: 1u64 }
+            }
+            return .Common(.MidiTimeCodeQuarterFrame(mtc_kind, u4.new(b0)))
+        }
+        return .Common(.Undefined(status, Vec.new<u7>()))
+    }
+    if status == 0xF2u8 {
+        if data.len() >= 2u64 {
+            return .Common(.SongPosition(u14.from_lsb_msb(data[0u64], data[1u64])))
+        }
+        let copy: Vec<u7> = Vec.with_capacity<u7>(data.len())
+        for b in data {
+            copy.push(b)
+        }
+        return .Common(.Undefined(status, move copy))
+    }
+    if status == 0xF3u8 {
+        if data.len() >= 1u64 {
+            return .Common(.SongSelect(data[0u64]))
+        }
+        return .Common(.Undefined(status, Vec.new<u7>()))
+    }
+    if status == 0xF6u8 {
+        return .Common(.TuneRequest)
+    }
+    if status == 0xF4u8 || status == 0xF5u8 {
+        let copy: Vec<u7> = Vec.with_capacity<u7>(data.len())
+        for b in data {
+            copy.push(b)
+        }
+        return .Common(.Undefined(status, move copy))
+    }
+    fail .InvalidStatus { byte: status, at: 0u64 }
+}
+
+/// Parse a standalone live MIDI 1.0 packet (status byte + 7-bit data bytes up to first byte >= 0x80).
+/// Trailing bytes after a complete message (or after `0xF7` in SysEx) are ignored, matching `midly::live::LiveEvent::parse`.
+pub fn parse_live(bytes: [u8]) -> LiveEvent fails { MidiError } {
+    if bytes.is_empty() {
+        fail .Empty
+    }
+    let status: u8 = bytes[0u64]
+    if status < 0x80u8 {
+        fail .InvalidStatus { byte: status, at: 0u64 }
+    }
+    // Collect leading 7-bit data bytes until end or next status byte (>= 0x80, including 0xF7 EOX)
+    let data: Vec<u7> = Vec.new<u7>()
+    for i in 1u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 0x80u8 {
+            break
+        }
+        data.push(u7.new(b))
+    }
+    decode_live_from_parts(status, data.view_of())?
+}
+
+/// Method alias for `parse_live`.
+pub fn LiveEvent.parse(bytes: [u8]) -> LiveEvent fails { MidiError } {
+    parse_live(bytes)?
+}
+
+/// Append a `SystemCommon` wire encoding into `out`.
+pub fn SystemCommon.write_into(c: SystemCommon, mut out: std.bytes.Bytes) {
+    match c {
+        .SysEx(data) => {
+            out.push_byte(0xF0u8)
+            for b in data {
+                out.push_byte(b.as_int())
+            }
+            out.push_byte(0xF7u8)
+        }
+        .MidiTimeCodeQuarterFrame(kind, val) => {
+            out.push_byte(0xF1u8)
+            out.push_byte((kind.as_code() << 4u8) | val.as_int())
+        }
+        .SongPosition(pos) => {
+            out.push_byte(0xF2u8)
+            out.push_byte(pos.lsb().as_int())
+            out.push_byte(pos.msb().as_int())
+        }
+        .SongSelect(song) => {
+            out.push_byte(0xF3u8)
+            out.push_byte(song.as_int())
+        }
+        .TuneRequest => {
+            out.push_byte(0xF6u8)
+        }
+        .Undefined(status, data) => {
+            out.push_byte(status)
+            for b in data {
+                out.push_byte(b.as_int())
+            }
+        }
+    }
+}
+
+/// Encode a `LiveEvent` into `out`, optionally applying MIDI 1.0 Running Status.
+/// System Realtime messages do not alter `running_status`; System Common messages clear it.
+pub fn encode_live_event_with_running_status(
+    ev: LiveEvent,
+    mut running_status: Option<u8>,
+    mut out: std.bytes.Bytes,
+) {
+    match ev {
+        .Midi { channel, message } => {
+            let status: u8 = message.status_byte(channel)
+            if running_status != .Some(status) {
+                running_status = .Some(status)
+                out.push_byte(status)
+            }
+            message.write_data_into(mut out)
+        }
+        .Common(common) => {
+            running_status = .None
+            common.write_into(mut out)
+        }
+        .Realtime(rt) => {
+            out.push_byte(rt.to_byte())
+        }
+    }
+}
+
+/// Append a standalone `LiveEvent` (with explicit status byte) into `out`.
+pub fn encode_live_event_into(ev: LiveEvent, mut out: std.bytes.Bytes) {
+    let rs: Option<u8> = .None
+    encode_live_event_with_running_status(ev, mut rs, mut out)
+}
+
+/// Encode a standalone `LiveEvent` into raw MIDI 1.0 wire bytes.
+pub fn encode_live_event(ev: LiveEvent) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    encode_live_event_into(ev, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Convert a `LiveEvent` into a `TrackEventKind` suitable for writing into an SMF file.
+/// Non-SMF messages (System Common other than SysEx, and System Realtime) are wrapped in `TrackEventKind.Escape`.
+pub fn LiveEvent.to_track_event_kind(ev: LiveEvent) -> TrackEventKind {
+    match ev {
+        .Midi { channel, message } => .Midi { channel, message },
+        .Common(common) => match common {
+            .SysEx(data) => {
+                let raw: Vec<u8> = Vec.with_capacity<u8>(data.len() + 1u64)
+                for b in data {
+                    raw.push(b.as_int())
+                }
+                raw.push(0xF7u8)
+                .SysEx(move raw)
+            }
+            other => {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+                other.write_into(mut buf)
+                .Escape(std.bytes.Bytes.into_vec(move buf))
+            }
+        },
+        .Realtime(rt) => {
+            let raw: Vec<u8> = Vec.with_capacity<u8>(1u64)
+            raw.push(rt.to_byte())
+            .Escape(move raw)
+        }
+    }
+}
+
+// --- Stateful MIDI 1.0 Wire Stream Parser ---
+
+/// Default maximum buffered SysEx payload size (`256 KiB`), matching upstream `midly::stream::DefaultBuffer`.
+pub fn default_max_sysex_len() -> u64 {
+    262_144u64
+}
+
+/// Stateful MIDI 1.0 byte stream parser.
+///
+/// Faithfully implements the MIDI 1.0 wire specification:
+/// - **Running Status:** Channel Voice status bytes (`0x80..=0xEF`) remain active across
+///   subsequent messages until superseded by another Channel Voice or System Common status byte.
+/// - **Interleaved System Realtime (`0xF8..=0xFF`):** Emitted immediately at any point in the
+///   byte stream — including between data bytes of a Channel Voice message or inside a SysEx —
+///   without disturbing Running Status or the in-progress message buffer.
+/// - **System Common (`0xF0..=0xF7`):** Cancels Running Status; `0xF1`/`0xF2`/`0xF3`/`0xF6`
+///   emit immediately upon reaching their spec byte count, and `0xF0` SysEx emits on `0xF7`
+///   (or upon arrival of any non-realtime status byte).
+@derive(Eq, Show)
+pub struct MidiStreamParser {
+    priv status: Option<u8>,
+    priv data: Vec<u7>,
+    priv max_sysex_len: u64,
+}
+
+/// Create a new `MidiStreamParser` with the default 256 KiB SysEx limit.
+pub fn MidiStreamParser.new() -> MidiStreamParser {
+    MidiStreamParser {
+        status: .None,
+        data: Vec.new<u7>(),
+        max_sysex_len: default_max_sysex_len(),
+    }
+}
+
+/// Create a new `MidiStreamParser` with a custom maximum buffered SysEx payload size.
+pub fn MidiStreamParser.with_max_sysex_len(max_len: u64) -> MidiStreamParser {
+    MidiStreamParser {
+        status: .None,
+        data: Vec.new<u7>(),
+        max_sysex_len: max_len,
+    }
+}
+
+/// Reset parser state, clearing any active Running Status and buffered bytes.
+pub fn MidiStreamParser.reset(mut p: MidiStreamParser) {
+    p.status = .None
+    p.data.clear()
+}
+
+/// Inspect the currently active Running Status byte (if any Channel Voice status is active).
+pub fn MidiStreamParser.running_status(p: MidiStreamParser) -> Option<u8> {
+    match p.status {
+        .Some(s) if s >= 0x80u8 && s <= 0xEFu8 => .Some(s),
+        _ => .None,
+    }
+}
+
+priv fn expected_stream_data_len(status: u8) -> u64 {
+    if status >= 0x80u8 && status <= 0xEFu8 {
+        MidiMessage.data_len_for_status(status)
+    } else if status == 0xF1u8 || status == 0xF3u8 {
+        1u64
+    } else if status == 0xF2u8 {
+        2u64
+    } else {
+        // 0xF0 (SysEx, variable), 0xF4/0xF5 (undefined), 0xF6 (0 bytes, handled on arrival)
+        0u64
+    }
+}
+
+priv fn emit_buffered_event(status: u8, data: [u7], mut out: Vec<LiveEvent>) {
+    let r: Result<LiveEvent, MidiError> = try decode_live_from_parts(status, data)
+    if r is .Ok(ev) {
+        out.push(move ev)
+    }
+}
+
+/// Feed a single raw MIDI 1.0 wire byte into `p`, appending any newly completed `LiveEvent`s to `out`.
+pub fn MidiStreamParser.feed_byte_into(mut p: MidiStreamParser, byte: u8, mut out: Vec<LiveEvent>) {
+    if byte < 0x80u8 {
+        // 7-bit data byte
+        let .Some(status) = p.status else {
+            return
+        }
+        let d: u7 = u7.new(byte)
+        if p.data.len() >= p.max_sysex_len {
+            // Payload exceeded configured buffer limit; drop cleanly per upstream midly
+            p.status = .None
+            p.data.clear()
+            return
+        }
+        p.data.push(d)
+        let need: u64 = expected_stream_data_len(status)
+        if need > 0u64 && p.data.len() == need {
+            emit_buffered_event(status, p.data.view_of(), mut out)
+            p.data.clear()
+            // Channel Voice (0x80..=0xEF) preserves Running Status; System Common clears it
+            if status >= 0xF0u8 {
+                p.status = .None
+            }
+        }
+        return
+    }
+
+    // Status byte (>= 0x80)
+    if byte >= 0xF8u8 {
+        // System Realtime: emit immediately, NEVER disturb Running Status or buffered data!
+        out.push(.Realtime(SystemRealtime.from_byte(byte)))
+        return
+    }
+
+    // Channel Voice (0x80..=0xEF) or System Common (0xF0..=0xF7)
+    // First finalize any open variable-length SysEx or undefined System Common message
+    if p.status is .Some(prev) {
+        if prev == 0xF0u8 || prev == 0xF4u8 || prev == 0xF5u8 {
+            emit_buffered_event(prev, p.data.view_of(), mut out)
+        }
+    }
+    p.data.clear()
+
+    if byte == 0xF6u8 {
+        // Tune Request has 0 data bytes: emit immediately and cancel Running Status
+        p.status = .None
+        out.push(.Common(.TuneRequest))
+    } else if byte == 0xF7u8 {
+        // End of Exclusive (EOX): already finalized 0xF0 above; cancel Running Status
+        p.status = .None
+    } else {
+        // 0x80..=0xEF or 0xF0..=0xF5: await data bytes
+        p.status = .Some(byte)
+    }
+}
+
+/// Feed a slice of raw MIDI 1.0 wire bytes into `p`, appending all completed `LiveEvent`s to `out`.
+pub fn MidiStreamParser.feed_into(mut p: MidiStreamParser, bytes: [u8], mut out: Vec<LiveEvent>) {
+    for b in bytes {
+        p.feed_byte_into(b, mut out)
+    }
+}
+
+/// Feed a slice of raw MIDI 1.0 wire bytes into `p` and return all newly completed `LiveEvent`s.
+pub fn MidiStreamParser.feed(mut p: MidiStreamParser, bytes: [u8]) -> Vec<LiveEvent> {
+    let out: Vec<LiveEvent> = Vec.new<LiveEvent>()
+    p.feed_into(bytes, mut out)
+    out
+}
+
+/// Signal stream boundary (e.g. end of stream), finalizing any pending variable-length SysEx
+/// or undefined System Common event into `out` and clearing parser state.
+pub fn MidiStreamParser.flush_into(mut p: MidiStreamParser, mut out: Vec<LiveEvent>) {
+    if p.status is .Some(prev) {
+        if prev == 0xF0u8 || prev == 0xF4u8 || prev == 0xF5u8 {
+            emit_buffered_event(prev, p.data.view_of(), mut out)
+        }
+    }
+    p.status = .None
+    p.data.clear()
+}
+
+/// Signal stream boundary and return any pending finalized `LiveEvent`s.
+pub fn MidiStreamParser.flush(mut p: MidiStreamParser) -> Vec<LiveEvent> {
+    let out: Vec<LiveEvent> = Vec.new<LiveEvent>()
+    p.flush_into(mut out)
+    out
+}

@@ -1,0 +1,9 @@
+/// Pure Blood Standard MIDI File (SMF 0/1/2), RIFF/RMID, Live MIDI 1.0 wire & stream parser,
+/// encoder (with optional Running Status), TempoMap, track merger, and note extractor.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "midly"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

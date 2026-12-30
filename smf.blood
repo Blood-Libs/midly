@@ -1,0 +1,211 @@
+/// Standard MIDI File (SMF 0/1/2) & RIFF/RMID parser (`parse`, `parse_strict`, `parse_lenient`)
+/// and encoder (`encode`, `encode_into`) with optional Running Status compression.
+namespace midly
+
+/// A parsed Standard MIDI File (`MThd` header + list of `MTrk` event tracks).
+@derive(Eq, Hash, Show)
+pub struct Smf {
+    /// File format (`SingleTrack` / `Parallel` / `Sequential`) and time division.
+    pub header: Header,
+    /// Ordered list of tracks, each a list of delta-timed `TrackEvent`s.
+    pub tracks: Vec<Vec<TrackEvent>>,
+}
+
+/// Create an empty `Smf` with the given `Header` and zero tracks.
+pub fn Smf.new(header: Header) -> Smf {
+    Smf {
+        header,
+        tracks: Vec.new<Vec<TrackEvent>>(),
+    }
+}
+
+priv fn parse_track_chunk(bytes: [u8], start: u64, end: u64, track_idx: u64, strict: bool) -> Vec<TrackEvent> fails { MidiError } {
+    let est: u64 = (end - start) / 3u64
+    let events: Vec<TrackEvent> = Vec.with_capacity<TrackEvent>(est)
+    let pos: u64 = start
+    let running_status: Option<u8> = .None
+    let saw_eot: bool = false
+
+    while pos < end {
+        let res: Result<(TrackEvent, u64), MidiError> = try parse_track_event_at(bytes, pos, end, mut running_status, strict)
+        match res {
+            .Ok(pair) => {
+                let ev: TrackEvent = pair.0
+                let next_pos: u64 = pair.1
+                if ev.kind is .Meta(.EndOfTrack) {
+                    saw_eot = true
+                } else {
+                    saw_eot = false
+                }
+                events.push(move ev)
+                if next_pos <= pos {
+                    // Defensive progress guarantee against any zero-advance anomaly
+                    break
+                }
+                pos = next_pos
+            }
+            .Err(err) => {
+                if strict {
+                    fail err
+                }
+                // Lenient mode: stop reading corrupted tail of this track cleanly
+                break
+            }
+        }
+    }
+
+    if strict && !saw_eot {
+        fail .MissingEndOfTrack { track: track_idx }
+    }
+    events
+}
+
+/// Parse an SMF (`.mid`) or RIFF/RMID (`.rmi`) byte slice with explicit strictness mode.
+///
+/// - When `strict == true`: enforces exact chunk lengths, rejects duplicate `MThd` chunks,
+///   enforces `tracks.len() == header_track_count` (and `== 1` for `Format.SingleTrack`),
+///   requires every track to end with `MetaMessage.EndOfTrack`, and rejects malformed VLQ/meta/events.
+/// - When `strict == false` (lenient, default): skips unknown chunks and duplicate headers,
+///   tolerates missing `EndOfTrack` markers, mismatched header track counts, and truncated trailing chunks/events.
+pub fn parse_with_mode(bytes: [u8], strict: bool) -> Smf fails { MidiError } {
+    let peeked: PeekedHeader = peek_smf_header(bytes)?
+    let end: u64 = peeked.smf_end
+    let tracks: Vec<Vec<TrackEvent>> = Vec.with_capacity<Vec<TrackEvent>>(peeked.track_count.to_u64())
+    let pos: u64 = peeked.tracks_offset
+
+    while pos < end {
+        if end - pos < 8u64 {
+            if strict {
+                fail .InvalidChunkHeader { at: pos }
+            }
+            break
+        }
+        let chunk_len: u64 = std.bytes.load_u32_be(bytes, pos + 4u64).to_u64()
+        let data_start: u64 = pos + 8u64
+        let avail: u64 = end - data_start
+        if chunk_len > avail && strict {
+            fail .UnexpectedEof { at: data_start }
+        }
+        let actual_len: u64 = if chunk_len <= avail { chunk_len } else { avail }
+        let data_end: u64 = data_start + actual_len
+
+        if tag_eq4(bytes, pos, 0x4Du8, 0x54u8, 0x72u8, 0x6Bu8) {
+            // "MTrk"
+            let track_idx: u64 = tracks.len()
+            let track_events: Vec<TrackEvent> = parse_track_chunk(bytes, data_start, data_end, track_idx, strict)?
+            tracks.push(move track_events)
+        } else if tag_eq4(bytes, pos, 0x4Du8, 0x54u8, 0x68u8, 0x64u8) {
+            // Duplicate "MThd"
+            if strict {
+                fail .DuplicateHeader { at: pos }
+            }
+        } else {
+            // Unknown chunk: SMF 1.0 spec mandates skipping unknown chunk types cleanly
+        }
+        pos = data_end
+    }
+
+    if strict {
+        if tracks.len() != peeked.track_count.to_u64() {
+            fail .InvalidTrackCount {
+                expected: peeked.track_count,
+                found: tracks.len(),
+            }
+        }
+        if peeked.header.format == .SingleTrack && tracks.len() != 1u64 {
+            fail .InvalidTrackCount {
+                expected: 1u16,
+                found: tracks.len(),
+            }
+        }
+    }
+
+    Smf {
+        header: peeked.header,
+        tracks: move tracks,
+    }
+}
+
+/// Parse an SMF (`.mid` or `.rmi`) byte slice in lenient mode (default, matching `kovaxis/midly`).
+pub fn parse(bytes: [u8]) -> Smf fails { MidiError } {
+    parse_with_mode(bytes, false)?
+}
+
+/// Parse an SMF (`.mid` or `.rmi`) byte slice in lenient mode, tolerating missing `EndOfTrack` markers
+/// and truncated trailing chunks/events.
+pub fn parse_lenient(bytes: [u8]) -> Smf fails { MidiError } {
+    parse_with_mode(bytes, false)?
+}
+
+/// Parse an SMF (`.mid` or `.rmi`) byte slice in strict SMF 1.0 conformance mode.
+pub fn parse_strict(bytes: [u8]) -> Smf fails { MidiError } {
+    parse_with_mode(bytes, true)?
+}
+
+/// Method alias for `parse`.
+pub fn Smf.parse(bytes: [u8]) -> Smf fails { MidiError } {
+    parse(bytes)?
+}
+
+/// Method alias for `parse_strict`.
+pub fn Smf.parse_strict(bytes: [u8]) -> Smf fails { MidiError } {
+    parse_strict(bytes)?
+}
+
+/// Method alias for `parse_lenient`.
+pub fn Smf.parse_lenient(bytes: [u8]) -> Smf fails { MidiError } {
+    parse_lenient(bytes)?
+}
+
+/// Encode an `Smf` into an existing `std.bytes.Bytes` buffer.
+/// Set `running_status = true` to compress repeated Channel Voice status bytes per SMF 1.0.
+pub fn encode_into(smf: Smf, running_status: bool, mut out: std.bytes.Bytes) fails { MidiError } {
+    let track_count: u64 = smf.tracks.len()
+    if track_count > 65535u64 {
+        fail .TooManyTracks { count: track_count }
+    }
+    // MThd header (14 bytes)
+    out.push_byte(0x4Du8)
+    out.push_byte(0x54u8)
+    out.push_byte(0x68u8)
+    out.push_byte(0x64u8)
+    out.push_u32_be(6u32)
+    out.push_u16_be(smf.header.format.to_u16())
+    out.push_u16_be(track_count.to_u16())
+    out.push_u16_be(smf.header.timing.to_u16())
+
+    // MTrk chunks
+    for track in smf.tracks {
+        out.push_byte(0x4Du8)
+        out.push_byte(0x54u8)
+        out.push_byte(0x72u8)
+        out.push_byte(0x6Bu8)
+        let len_pos: u64 = out.len()
+        out.push_u32_be(0u32)
+        let body_start: u64 = out.len()
+
+        let rs: Option<u8> = .None
+        for ev in track {
+            write_track_event_into(ev, mut rs, running_status, mut out)?
+        }
+
+        let body_len: u64 = out.len() - body_start
+        if body_len > 0xFFFF_FFFFu64 {
+            fail .TrackTooLarge { size: body_len }
+        }
+        out.put_u32_be(len_pos, body_len.to_u32())
+    }
+}
+
+/// Encode an `Smf` to standard `.mid` bytes.
+/// Set `running_status = true` for Running Status compression, or `false` for explicit status bytes.
+pub fn encode(smf: Smf, running_status: bool) -> Vec<u8> fails { MidiError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    encode_into(smf, running_status, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Method alias for `encode`.
+pub fn Smf.encode(smf: Smf, running_status: bool) -> Vec<u8> fails { MidiError } {
+    encode(smf, running_status)?
+}

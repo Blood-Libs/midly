@@ -1,0 +1,896 @@
+/// MIDI primitive integer types (`u4`, `u7`, `u14`, `u15`, `u24`, `u28`),
+/// Variable Length Quantity (VLQ) codec, SMF Header / Timing / SMPTE primitives,
+/// zero-allocation header validator (`peek_smf_header` / `validate_smf_header`),
+/// and musical helpers (`note_name`, `note_to_freq_hz`, `PitchBend`, `pitch_bend_f64`).
+namespace midly
+
+// --- Restricted MIDI Integer Types ---
+
+/// A 4-bit unsigned integer (`0..=15`), used for MIDI channels (`0..=15`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct u4 {
+    priv value: u8,
+}
+
+/// Maximum value representable by `u4` (`15`).
+pub fn u4.max_value() -> u4 {
+    u4 { value: 15u8 }
+}
+
+/// Lossily construct a `u4` by masking to the low 4 bits (`raw & 0x0F`).
+pub fn u4.new(raw: u8) -> u4 {
+    u4 { value: raw & 0x0Fu8 }
+}
+
+/// Lossily construct a `u4` by masking to the low 4 bits.
+pub fn u4.from_lossy(raw: u8) -> u4 {
+    u4 { value: raw & 0x0Fu8 }
+}
+
+/// Checked construction returning `.None` if `raw > 15`.
+pub fn u4.check(raw: u8) -> Option<u4> {
+    if raw <= 15u8 { .Some(u4 { value: raw }) } else { .None }
+}
+
+/// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 15`.
+pub fn u4.from_checked(raw: u8) -> u4 fails { MidiError } {
+    if raw <= 15u8 {
+        u4 { value: raw }
+    } else {
+        fail .ValueOutOfRange { max: 15u32, found: raw.to_u32() }
+    }
+}
+
+/// Unwrap the underlying `u8` value (`0..=15`).
+pub fn u4.as_int(v: u4) -> u8 {
+    v.value
+}
+
+/// Unwrap the underlying `u8` value (`0..=15`).
+pub fn u4.as_u8(v: u4) -> u8 {
+    v.value
+}
+
+/// A 7-bit unsigned integer (`0..=127`), used for MIDI keys, velocities, controllers, programs, and ports.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct u7 {
+    priv value: u8,
+}
+
+/// Maximum value representable by `u7` (`127`).
+pub fn u7.max_value() -> u7 {
+    u7 { value: 127u8 }
+}
+
+/// Lossily construct a `u7` by masking to the low 7 bits (`raw & 0x7F`).
+pub fn u7.new(raw: u8) -> u7 {
+    u7 { value: raw & 0x7Fu8 }
+}
+
+/// Lossily construct a `u7` by masking to the low 7 bits.
+pub fn u7.from_lossy(raw: u8) -> u7 {
+    u7 { value: raw & 0x7Fu8 }
+}
+
+/// Checked construction returning `.None` if `raw > 127`.
+pub fn u7.check(raw: u8) -> Option<u7> {
+    if raw <= 127u8 { .Some(u7 { value: raw }) } else { .None }
+}
+
+/// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 127`.
+pub fn u7.from_checked(raw: u8) -> u7 fails { MidiError } {
+    if raw <= 127u8 {
+        u7 { value: raw }
+    } else {
+        fail .ValueOutOfRange { max: 127u32, found: raw.to_u32() }
+    }
+}
+
+/// Unwrap the underlying `u8` value (`0..=127`).
+pub fn u7.as_int(v: u7) -> u8 {
+    v.value
+}
+
+/// Unwrap the underlying `u8` value (`0..=127`).
+pub fn u7.as_u8(v: u7) -> u8 {
+    v.value
+}
+
+/// A 14-bit unsigned integer (`0..=16383`), used for MIDI Pitch Bend and Song Position Pointer.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct u14 {
+    priv value: u16,
+}
+
+/// Maximum value representable by `u14` (`16383` / `0x3FFF`).
+pub fn u14.max_value() -> u14 {
+    u14 { value: 0x3FFFu16 }
+}
+
+/// Lossily construct a `u14` by masking to the low 14 bits (`raw & 0x3FFF`).
+pub fn u14.new(raw: u16) -> u14 {
+    u14 { value: raw & 0x3FFFu16 }
+}
+
+/// Lossily construct a `u14` by masking to the low 14 bits.
+pub fn u14.from_lossy(raw: u16) -> u14 {
+    u14 { value: raw & 0x3FFFu16 }
+}
+
+/// Checked construction returning `.None` if `raw > 16383`.
+pub fn u14.check(raw: u16) -> Option<u14> {
+    if raw <= 0x3FFFu16 { .Some(u14 { value: raw }) } else { .None }
+}
+
+/// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 16383`.
+pub fn u14.from_checked(raw: u16) -> u14 fails { MidiError } {
+    if raw <= 0x3FFFu16 {
+        u14 { value: raw }
+    } else {
+        fail .ValueOutOfRange { max: 0x3FFFu32, found: raw.to_u32() }
+    }
+}
+
+/// Construct a `u14` from MIDI 7-bit LSB and MSB bytes (`(msb << 7) | lsb`).
+pub fn u14.from_lsb_msb(lsb: u7, msb: u7) -> u14 {
+    u14 { value: (msb.value.to_u16() << 7u16) | lsb.value.to_u16() }
+}
+
+/// Extract the low 7-bit byte (LSB).
+pub fn u14.lsb(v: u14) -> u7 {
+    u7 { value: (v.value & 0x7Fu16).to_u8() }
+}
+
+/// Extract the high 7-bit byte (MSB).
+pub fn u14.msb(v: u14) -> u7 {
+    u7 { value: ((v.value >> 7u16) & 0x7Fu16).to_u8() }
+}
+
+/// Unwrap the underlying `u16` value (`0..=16383`).
+pub fn u14.as_int(v: u14) -> u16 {
+    v.value
+}
+
+/// Unwrap the underlying `u16` value (`0..=16383`).
+pub fn u14.as_u16(v: u14) -> u16 {
+    v.value
+}
+
+/// A 15-bit unsigned integer (`0..=32767`), used for SMF metrical timing (PPQN / ticks per quarter note).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct u15 {
+    priv value: u16,
+}
+
+/// Maximum value representable by `u15` (`32767` / `0x7FFF`).
+pub fn u15.max_value() -> u15 {
+    u15 { value: 0x7FFFu16 }
+}
+
+/// Lossily construct a `u15` by masking to the low 15 bits (`raw & 0x7FFF`).
+pub fn u15.new(raw: u16) -> u15 {
+    u15 { value: raw & 0x7FFFu16 }
+}
+
+/// Lossily construct a `u15` by masking to the low 15 bits.
+pub fn u15.from_lossy(raw: u16) -> u15 {
+    u15 { value: raw & 0x7FFFu16 }
+}
+
+/// Checked construction returning `.None` if `raw > 32767`.
+pub fn u15.check(raw: u16) -> Option<u15> {
+    if raw <= 0x7FFFu16 { .Some(u15 { value: raw }) } else { .None }
+}
+
+/// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 32767`.
+pub fn u15.from_checked(raw: u16) -> u15 fails { MidiError } {
+    if raw <= 0x7FFFu16 {
+        u15 { value: raw }
+    } else {
+        fail .ValueOutOfRange { max: 0x7FFFu32, found: raw.to_u32() }
+    }
+}
+
+/// Unwrap the underlying `u16` value (`0..=32767`).
+pub fn u15.as_int(v: u15) -> u16 {
+    v.value
+}
+
+/// Unwrap the underlying `u16` value (`0..=32767`).
+pub fn u15.as_u16(v: u15) -> u16 {
+    v.value
+}
+
+/// A 24-bit unsigned integer (`0..=16_777_215`), used for SMF Tempo (microseconds per quarter note).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct u24 {
+    priv value: u32,
+}
+
+/// Maximum value representable by `u24` (`16_777_215` / `0x00FF_FFFF`).
+pub fn u24.max_value() -> u24 {
+    u24 { value: 0x00FF_FFFFu32 }
+}
+
+/// Lossily construct a `u24` by masking to the low 24 bits (`raw & 0x00FF_FFFF`).
+pub fn u24.new(raw: u32) -> u24 {
+    u24 { value: raw & 0x00FF_FFFFu32 }
+}
+
+/// Lossily construct a `u24` by masking to the low 24 bits.
+pub fn u24.from_lossy(raw: u32) -> u24 {
+    u24 { value: raw & 0x00FF_FFFFu32 }
+}
+
+/// Checked construction returning `.None` if `raw > 0x00FF_FFFF`.
+pub fn u24.check(raw: u32) -> Option<u24> {
+    if raw <= 0x00FF_FFFFu32 { .Some(u24 { value: raw }) } else { .None }
+}
+
+/// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 0x00FF_FFFF`.
+pub fn u24.from_checked(raw: u32) -> u24 fails { MidiError } {
+    if raw <= 0x00FF_FFFFu32 {
+        u24 { value: raw }
+    } else {
+        fail .ValueOutOfRange { max: 0x00FF_FFFFu32, found: raw }
+    }
+}
+
+/// Unwrap the underlying `u32` value (`0..=16_777_215`).
+pub fn u24.as_int(v: u24) -> u32 {
+    v.value
+}
+
+/// Unwrap the underlying `u32` value (`0..=16_777_215`).
+pub fn u24.as_u32(v: u24) -> u32 {
+    v.value
+}
+
+/// A 28-bit unsigned integer (`0..=268_435_455`), used for SMF Variable Length Quantities (VLQ).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct u28 {
+    priv value: u32,
+}
+
+/// Maximum value representable by `u28` (`268_435_455` / `0x0FFF_FFFF`).
+pub fn u28.max_value() -> u28 {
+    u28 { value: 0x0FFF_FFFFu32 }
+}
+
+/// Lossily construct a `u28` by masking to the low 28 bits (`raw & 0x0FFF_FFFF`).
+pub fn u28.new(raw: u32) -> u28 {
+    u28 { value: raw & 0x0FFF_FFFFu32 }
+}
+
+/// Lossily construct a `u28` by masking to the low 28 bits.
+pub fn u28.from_lossy(raw: u32) -> u28 {
+    u28 { value: raw & 0x0FFF_FFFFu32 }
+}
+
+/// Checked construction returning `.None` if `raw > 0x0FFF_FFFF`.
+pub fn u28.check(raw: u32) -> Option<u28> {
+    if raw <= 0x0FFF_FFFFu32 { .Some(u28 { value: raw }) } else { .None }
+}
+
+/// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 0x0FFF_FFFF`.
+pub fn u28.from_checked(raw: u32) -> u28 fails { MidiError } {
+    if raw <= 0x0FFF_FFFFu32 {
+        u28 { value: raw }
+    } else {
+        fail .ValueOutOfRange { max: 0x0FFF_FFFFu32, found: raw }
+    }
+}
+
+/// Unwrap the underlying `u32` value (`0..=268_435_455`).
+pub fn u28.as_int(v: u28) -> u32 {
+    v.value
+}
+
+/// Unwrap the underlying `u32` value (`0..=268_435_455`).
+pub fn u28.as_u32(v: u28) -> u32 {
+    v.value
+}
+
+// --- Variable Length Quantity (VLQ) Codec ---
+
+/// Result of decoding an SMF 1.0 Variable Length Quantity (1..=4 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct VlqRead {
+    /// Decoded 28-bit unsigned value.
+    pub value: u28,
+    /// Number of bytes consumed (`1..=4`).
+    pub bytes_read: u64,
+}
+
+/// Compute the exact encoded byte length (`1..=4`) of a `u28` VLQ value.
+pub fn vlq_len(value: u28) -> u64 {
+    let raw: u32 = value.value
+    if raw < 0x80u32 {
+        1u64
+    } else if raw < 0x4000u32 {
+        2u64
+    } else if raw < 0x0020_0000u32 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+/// Decode an SMF 1.0 Variable Length Quantity (1..=4 bytes) starting at `at` with 0 heap allocations.
+/// Fails on EOF or if more than 4 continuation bytes are encountered.
+pub fn read_vlq(bytes: [u8], at: u64) -> VlqRead fails { MidiError } {
+    let n: u64 = bytes.len()
+    if at >= n {
+        fail .UnexpectedEof { at }
+    }
+    let acc: u32 = 0u32
+    let pos: u64 = at
+    for step in 0u64..4u64 {
+        let _ = step
+        if pos >= n {
+            fail .InvalidVlq { at }
+        }
+        let b: u8 = bytes[pos]
+        pos += 1u64
+        acc = (acc << 7u32) | (b & 0x7Fu8).to_u32()
+        if (b & 0x80u8) == 0u8 {
+            return VlqRead {
+                value: u28 { value: acc },
+                bytes_read: pos - at,
+            }
+        }
+    }
+    fail .InvalidVlq { at }
+}
+
+/// Lenient VLQ decoder matching upstream `midly` non-strict behavior:
+/// accepts a 4-byte sequence even if the 4th byte has the continuation bit set,
+/// and accepts EOF mid-VLQ once at least one byte has been read.
+pub fn read_vlq_lenient(bytes: [u8], at: u64) -> VlqRead fails { MidiError } {
+    let n: u64 = bytes.len()
+    if at >= n {
+        fail .UnexpectedEof { at }
+    }
+    let acc: u32 = 0u32
+    let pos: u64 = at
+    for step in 0u64..4u64 {
+        let _ = step
+        if pos >= n {
+            return VlqRead {
+                value: u28 { value: acc },
+                bytes_read: pos - at,
+            }
+        }
+        let b: u8 = bytes[pos]
+        pos += 1u64
+        acc = (acc << 7u32) | (b & 0x7Fu8).to_u32()
+        if (b & 0x80u8) == 0u8 {
+            return VlqRead {
+                value: u28 { value: acc },
+                bytes_read: pos - at,
+            }
+        }
+    }
+    VlqRead {
+        value: u28 { value: acc },
+        bytes_read: pos - at,
+    }
+}
+
+/// Append a `u28` encoded as 1..=4 SMF VLQ bytes to `out`.
+pub fn write_vlq(mut out: std.bytes.Bytes, value: u28) {
+    let raw: u32 = value.value
+    if raw >= 0x0020_0000u32 {
+        out.push_byte(((raw >> 21u32) & 0x7Fu32).to_u8() | 0x80u8)
+    }
+    if raw >= 0x4000u32 {
+        out.push_byte(((raw >> 14u32) & 0x7Fu32).to_u8() | 0x80u8)
+    }
+    if raw >= 0x80u32 {
+        out.push_byte(((raw >> 7u32) & 0x7Fu32).to_u8() | 0x80u8)
+    }
+    out.push_byte((raw & 0x7Fu32).to_u8())
+}
+
+/// Write a `u28` encoded as 1..=4 SMF VLQ bytes into `dst` starting at `at`, returning bytes written.
+pub fn write_vlq_to_slice(mut dst: [u8], at: u64, value: u28) -> u64 fails { MidiError } {
+    let needed: u64 = vlq_len(value)
+    if at > dst.len() || dst.len() - at < needed {
+        fail .BufferTooSmall { at, needed }
+    }
+    let raw: u32 = value.value
+    let pos: u64 = at
+    if raw >= 0x0020_0000u32 {
+        dst[pos] = ((raw >> 21u32) & 0x7Fu32).to_u8() | 0x80u8
+        pos += 1u64
+    }
+    if raw >= 0x4000u32 {
+        dst[pos] = ((raw >> 14u32) & 0x7Fu32).to_u8() | 0x80u8
+        pos += 1u64
+    }
+    if raw >= 0x80u32 {
+        dst[pos] = ((raw >> 7u32) & 0x7Fu32).to_u8() | 0x80u8
+        pos += 1u64
+    }
+    dst[pos] = (raw & 0x7Fu32).to_u8()
+    needed
+}
+
+/// Encode a `u28` as a standalone `Vec<u8>` of 1..=4 SMF VLQ bytes.
+pub fn encode_vlq(value: u28) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vlq_len(value))
+    write_vlq(mut out, value)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Pitch Bend & Musical Helpers ---
+
+/// 14-bit MIDI pitch bend value: `0x0000` full down, `0x2000` center (no bend), `0x3FFF` full up.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PitchBend {
+    pub raw: u14,
+}
+
+/// Minimum pitch bend (`0x0000`, `-1.0`).
+pub fn PitchBend.min_value() -> PitchBend {
+    PitchBend { raw: u14 { value: 0x0000u16 } }
+}
+
+/// Center pitch bend (`0x2000`, `0.0`, no bend).
+pub fn PitchBend.mid_value() -> PitchBend {
+    PitchBend { raw: u14 { value: 0x2000u16 } }
+}
+
+/// Maximum pitch bend (`0x3FFF`, `+8191/8192`).
+pub fn PitchBend.max_value() -> PitchBend {
+    PitchBend { raw: u14 { value: 0x3FFFu16 } }
+}
+
+/// Construct a `PitchBend` from a signed integer in `[-8192, 8191]` (clamped).
+pub fn PitchBend.from_int(delta: i16) -> PitchBend {
+    let clamped: i16 = std.num.clamp(delta, -8192i16, 8191i16)
+    let shifted: u16 = (clamped.to_i32() + 8192i32).to_u16()
+    PitchBend { raw: u14 { value: shifted } }
+}
+
+/// Construct a `PitchBend` from an `f64` in `[-1.0, 1.0)` (clamped).
+pub fn PitchBend.from_f64(v: f64) -> PitchBend {
+    if v != v {
+        return PitchBend.mid_value()
+    }
+    let c: f64 = if v < -1.0 {
+        -1.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+    let scaled: i32 = (c * 8192.0).to_i32()
+    let clamped: i16 = std.num.clamp(scaled, -8192i32, 8191i32).to_i16()
+    PitchBend.from_int(clamped)
+}
+
+/// Construct a `PitchBend` from an `f32` in `[-1.0, 1.0)` (clamped).
+pub fn PitchBend.from_f32(v: f32) -> PitchBend {
+    PitchBend.from_f64(v.to_f64())
+}
+
+/// Signed offset in `[-8192, 8191]` (`0` at center `0x2000`).
+pub fn PitchBend.as_int(b: PitchBend) -> i16 {
+    (b.raw.value.to_i32() - 8192i32).to_i16()
+}
+
+/// Normalized pitch bend in `[-1.0, 1.0)` (`0.0` at center `0x2000`).
+pub fn PitchBend.as_f64(b: PitchBend) -> f64 {
+    b.as_int().to_f64() / 8192.0
+}
+
+/// Normalized pitch bend in `[-1.0, 1.0)` as `f32`.
+pub fn PitchBend.as_f32(b: PitchBend) -> f32 {
+    b.as_int().to_f32() / 8192.0f32
+}
+
+/// Convert a `PitchBend` to a normalized `f64` in `[-1.0, 1.0)`.
+pub fn pitch_bend_f64(bend: PitchBend) -> f64 {
+    bend.as_f64()
+}
+
+/// Convert a raw `u14` pitch bend value (`0..=16383`) to a normalized `f64` in `[-1.0, 1.0)`.
+pub fn pitch_bend_u14_f64(raw: u14) -> f64 {
+    PitchBend { raw }.as_f64()
+}
+
+/// Scientific pitch name for a MIDI key (`0..=127`), e.g. `60 -> "C4"`, `69 -> "A4"`, `0 -> "C-1"`, `127 -> "G9"`.
+pub fn note_name(key: u7) -> str {
+    let k: u8 = key.value
+    let pc: u8 = k % 12u8
+    let oct: i64 = (k / 12u8).to_i64() - 1i64
+    let name: str = match pc {
+        0u8 => "C",
+        1u8 => "C#",
+        2u8 => "D",
+        3u8 => "D#",
+        4u8 => "E",
+        5u8 => "F",
+        6u8 => "F#",
+        7u8 => "G",
+        8u8 => "G#",
+        9u8 => "A",
+        10u8 => "A#",
+        _ => "B",
+    }
+    "${name}${oct}"
+}
+
+/// Equal-temperament frequency in Hz for a MIDI key (`A4 = key 69 = 440.0 Hz`).
+/// Uses exact IEEE-754 power-of-2 octave scaling with 12-semitone double-precision ratios (0 heap allocations).
+pub fn note_to_freq_hz(key: u7) -> f64 {
+    // 2^(n / 12) for n = 0..11 to full IEEE-754 f64 precision
+    let semitones: [f64; 12] = [
+        1.0,
+        1.0594630943592953,
+        1.122462048309373,
+        1.189207115002721,
+        1.2599210498948732,
+        1.3348398541700344,
+        1.4142135623730951,
+        1.4983070768766815,
+        1.5874010519681994,
+        1.681792830507429,
+        1.7817974362806785,
+        1.8877486253633868,
+    ]
+    let diff: i32 = key.value.to_i32() - 69i32
+    // Euclidean division by 12 so `rem` is always in `0..=11`
+    let oct: i32 = if diff >= 0i32 {
+        diff / 12i32
+    } else {
+        (diff - 11i32) / 12i32
+    }
+    let rem: u64 = (diff - oct * 12i32).to_u64()
+    let freq: f64 = 440.0 * semitones[rem]
+    if oct > 0i32 {
+        let steps: u64 = oct.to_u64()
+        for _ in 0u64..steps {
+            freq = freq * 2.0
+        }
+    } else if oct < 0i32 {
+        let steps: u64 = (-oct).to_u64()
+        for _ in 0u64..steps {
+            freq = freq * 0.5
+        }
+    }
+    freq
+}
+
+// --- SMF Format, SMPTE Fps, Timing, SmpteTime, Header ---
+
+/// Track layout format declared in an SMF `MThd` header.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Format {
+    /// Format 0: single track containing all channel and meta events.
+    SingleTrack,
+    /// Format 1: multiple tracks played simultaneously.
+    Parallel,
+    /// Format 2: multiple independent sequential patterns/songs.
+    Sequential,
+}
+
+/// Decode a big-endian SMF format word (`0`, `1`, or `2`).
+pub fn Format.from_u16(raw: u16) -> Format fails { MidiError } {
+    match raw {
+        0u16 => .SingleTrack,
+        1u16 => .Parallel,
+        2u16 => .Sequential,
+        _ => fail .InvalidFormat { raw },
+    }
+}
+
+/// Encode an SMF format to its 16-bit wire value (`0`, `1`, or `2`).
+pub fn Format.to_u16(f: Format) -> u16 {
+    match f {
+        .SingleTrack => 0u16,
+        .Parallel => 1u16,
+        .Sequential => 2u16,
+    }
+}
+
+/// Standard SMPTE frame rates defined by MIDI 1.0 / SMF 1.0.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Fps {
+    /// 24 frames per second (film).
+    Fps24,
+    /// 25 frames per second (PAL).
+    Fps25,
+    /// 29.97 drop-frame (`30 / 1.001`) frames per second (NTSC).
+    Fps29,
+    /// 30 frames per second (non-drop NTSC).
+    Fps30,
+}
+
+/// Decode an integer FPS value (`24`, `25`, `29`, `30`).
+pub fn Fps.from_int(raw: u8) -> Option<Fps> {
+    match raw {
+        24u8 => .Some(.Fps24),
+        25u8 => .Some(.Fps25),
+        29u8 => .Some(.Fps29),
+        30u8 => .Some(.Fps30),
+        _ => .None,
+    }
+}
+
+/// Decode the 2-bit SMPTE offset FPS code (`0..=3`).
+pub fn Fps.from_code(code: u8) -> Option<Fps> {
+    match code {
+        0u8 => .Some(.Fps24),
+        1u8 => .Some(.Fps25),
+        2u8 => .Some(.Fps29),
+        3u8 => .Some(.Fps30),
+        _ => .None,
+    }
+}
+
+/// Encode the 2-bit SMPTE offset FPS code (`0..=3`).
+pub fn Fps.as_code(f: Fps) -> u8 {
+    match f {
+        .Fps24 => 0u8,
+        .Fps25 => 1u8,
+        .Fps29 => 2u8,
+        .Fps30 => 3u8,
+    }
+}
+
+/// Integral approximate frames per second (`24`, `25`, `29`, `30`).
+pub fn Fps.as_int(f: Fps) -> u8 {
+    match f {
+        .Fps24 => 24u8,
+        .Fps25 => 25u8,
+        .Fps29 => 29u8,
+        .Fps30 => 30u8,
+    }
+}
+
+/// Exact frames per second as `f64` (`29.97 = 30.0 / 1.001` for `Fps29`).
+pub fn Fps.as_f64(f: Fps) -> f64 {
+    match f {
+        .Fps24 => 24.0,
+        .Fps25 => 25.0,
+        .Fps29 => 30.0 / 1.001,
+        .Fps30 => 30.0,
+    }
+}
+
+/// Exact frames per second as `f32`.
+pub fn Fps.as_f32(f: Fps) -> f32 {
+    f.as_f64().to_f32()
+}
+
+/// Time division declared in an SMF `MThd` header.
+@derive(Copy, Eq, Hash, Show)
+pub enum Timing {
+    /// Ticks per quarter note (PPQN), 15-bit positive integer (`1..=32767`).
+    Metrical(u15),
+    /// SMPTE timecode: `(fps, subframes_per_frame)` where tick duration is `1 / (fps * subframes)`.
+    Timecode(Fps, u8),
+}
+
+/// Decode a big-endian SMF timing division word.
+pub fn Timing.from_u16(raw: u16) -> Timing fails { MidiError } {
+    if (raw & 0x8000u16) != 0u16 {
+        let hi: u8 = ((raw >> 8u16) & 0xFFu16).to_u8()
+        // Two's complement negation via unsigned arithmetic (trap-free for all 0x80..=0xFF)
+        let neg_fps: u8 = (256u16 - hi.to_u16()).to_u8()
+        let subframe: u8 = (raw & 0xFFu16).to_u8()
+        let .Some(fps) = Fps.from_int(neg_fps) else {
+            fail .InvalidTiming { raw }
+        }
+        if subframe == 0u8 {
+            fail .InvalidTiming { raw }
+        }
+        .Timecode(fps, subframe)
+    } else {
+        if raw == 0u16 {
+            fail .InvalidTiming { raw }
+        }
+        .Metrical(u15 { value: raw })
+    }
+}
+
+/// Encode an SMF timing division to its 16-bit wire value.
+pub fn Timing.to_u16(t: Timing) -> u16 {
+    match t {
+        .Metrical(ppqn) => ppqn.value,
+        .Timecode(fps, subframe) => {
+            let hi: u16 = 256u16 - fps.as_int().to_u16()
+            (hi << 8u16) | subframe.to_u16()
+        }
+    }
+}
+
+/// Validated SMPTE time-of-day offset (`MetaMessage.SmpteOffset`, `0x54`).
+@derive(Copy, Eq, Hash, Show)
+pub struct SmpteTime {
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub frame: u8,
+    pub subframe: u8,
+    pub fps: Fps,
+}
+
+/// Checked constructor for `SmpteTime` enforcing SMF 1.0 bounds:
+/// `hour < 24`, `minute < 60`, `second < 60`, `frame < fps.as_int()`, `subframe < 100`.
+pub fn SmpteTime.new(hour: u8, minute: u8, second: u8, frame: u8, subframe: u8, fps: Fps) -> Option<SmpteTime> {
+    if hour >= 24u8 || minute >= 60u8 || second >= 60u8 || frame >= fps.as_int() || subframe >= 100u8 {
+        return .None
+    }
+    .Some(SmpteTime { hour, minute, second, frame, subframe, fps })
+}
+
+/// Decode 5 raw SMF bytes into a validated `SmpteTime`.
+pub fn SmpteTime.from_bytes(bytes: [u8], at: u64) -> SmpteTime fails { MidiError } {
+    if at > bytes.len() || bytes.len() - at < 5u64 {
+        fail .UnexpectedEof { at }
+    }
+    let hr_byte: u8 = bytes[at]
+    let hour: u8 = hr_byte & 0x1Fu8
+    let fps_code: u8 = (hr_byte >> 5u8) & 0x03u8
+    let .Some(fps) = Fps.from_code(fps_code) else {
+        fail .InvalidSmpteTime { at }
+    }
+    let minute: u8 = bytes[at + 1u64]
+    let second: u8 = bytes[at + 2u64]
+    let frame: u8 = bytes[at + 3u64]
+    let subframe: u8 = bytes[at + 4u64]
+    let .Some(t) = SmpteTime.new(hour, minute, second, frame, subframe, fps) else {
+        fail .InvalidSmpteTime { at }
+    }
+    t
+}
+
+/// Encode `SmpteTime` into its 5-byte SMF wire representation.
+pub fn SmpteTime.encode(t: SmpteTime) -> [u8; 5] {
+    let hr_byte: u8 = (t.hour & 0x1Fu8) | ((t.fps.as_code() & 0x03u8) << 5u8)
+    [hr_byte, t.minute, t.second, t.frame, t.subframe]
+}
+
+/// Fractional seconds within the minute (`second + (frame + subframe / 100) / fps`).
+pub fn SmpteTime.second_f64(t: SmpteTime) -> f64 {
+    t.second.to_f64() + ((t.frame.to_f64() + t.subframe.to_f64() / 100.0) / t.fps.as_f64())
+}
+
+/// Parsed SMF `MThd` header metadata.
+@derive(Copy, Eq, Hash, Show)
+pub struct Header {
+    /// Track organization format (`SingleTrack`, `Parallel`, or `Sequential`).
+    pub format: Format,
+    /// Time division (`Metrical` PPQN or SMPTE `Timecode`).
+    pub timing: Timing,
+}
+
+/// Create a new `Header`.
+pub fn Header.new(format: Format, timing: Timing) -> Header {
+    Header { format, timing }
+}
+
+// --- Zero-Allocation RIFF/RMID Unwrapper & SMF Header Validator ---
+
+/// Result of zero-allocation `peek_smf_header`.
+@derive(Copy, Eq, Hash, Show)
+pub struct PeekedHeader {
+    /// Decoded SMF format and timing division.
+    pub header: Header,
+    /// Declared track count from the `MThd` chunk.
+    pub track_count: u16,
+    /// Byte offset inside the input where the first chunk after `MThd` begins.
+    pub tracks_offset: u64,
+    /// End byte offset of the SMF payload (equals `bytes.len()` for raw `.mid`, or `data` chunk end for RIFF/RMID).
+    pub smf_end: u64,
+    /// Declared `MThd` payload length (standard SMF is `6`).
+    pub header_chunk_len: u32,
+    /// `true` if the SMF payload was unwrapped from a `RIFF`/`RMID` container.
+    pub is_rmid: bool,
+}
+
+priv fn tag_eq4(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if at > bytes.len() || bytes.len() - at < 4u64 {
+        return false
+    }
+    bytes[at] == a
+        && bytes[at + 1u64] == b
+        && bytes[at + 2u64] == c
+        && bytes[at + 3u64] == d
+}
+
+/// Zero-allocation helper to locate the `(start, end, is_rmid)` span of raw SMF bytes,
+/// transparently unwrapping `RIFF`/`RMID` containers when present.
+priv fn unwrap_smf_span(bytes: [u8]) -> (u64, u64, bool) fails { MidiError } {
+    let total: u64 = bytes.len()
+    if total == 0u64 {
+        fail .Empty
+    }
+    if total < 4u64 {
+        fail .NotMidi
+    }
+    // Raw SMF: "MThd"
+    if tag_eq4(bytes, 0u64, 0x4Du8, 0x54u8, 0x68u8, 0x64u8) {
+        return (0u64, total, false)
+    }
+    // RIFF/RMID container: "RIFF" <le32 size> "RMID" ... "data" <le32 size> <smf>
+    if !tag_eq4(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8) {
+        fail .NotMidi
+    }
+    if total < 12u64 {
+        fail .InvalidRiff { at: 0u64 }
+    }
+    let riff_len: u64 = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    if !tag_eq4(bytes, 8u64, 0x52u8, 0x4Du8, 0x49u8, 0x44u8) {
+        fail .InvalidRiff { at: 8u64 }
+    }
+    let riff_end: u64 = if riff_len <= total - 8u64 { 8u64 + riff_len } else { total }
+    let pos: u64 = 12u64
+    while pos + 8u64 <= riff_end {
+        let sub_len: u64 = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+        let data_start: u64 = pos + 8u64
+        let avail: u64 = riff_end - data_start
+        let data_len: u64 = if sub_len <= avail { sub_len } else { avail }
+        if tag_eq4(bytes, pos, 0x64u8, 0x61u8, 0x74u8, 0x61u8) {
+            return (data_start, data_start + data_len, true)
+        }
+        let pad: u64 = if (sub_len & 1u64) == 1u64 { 1u64 } else { 0u64 }
+        if sub_len > avail || avail - sub_len < pad {
+            break
+        }
+        pos = data_start + sub_len + pad
+    }
+    fail .InvalidRiff { at: pos }
+}
+
+/// Zero-allocation SMF header inspector supporting raw `.mid` and `RIFF`/`RMID` containers.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn peek_smf_header(bytes: [u8]) -> PeekedHeader fails { MidiError } {
+    let span: (u64, u64, bool) = unwrap_smf_span(bytes)?
+    let start: u64 = span.0
+    let end: u64 = span.1
+    let is_rmid: bool = span.2
+
+    if end - start < 14u64 {
+        if end - start >= 4u64 && !tag_eq4(bytes, start, 0x4Du8, 0x54u8, 0x68u8, 0x64u8) {
+            fail .NotMidi
+        }
+        fail .UnexpectedEof { at: start }
+    }
+    if !tag_eq4(bytes, start, 0x4Du8, 0x54u8, 0x68u8, 0x64u8) {
+        fail .NotMidi
+    }
+    let chunk_len: u32 = std.bytes.load_u32_be(bytes, start + 4u64)
+    if chunk_len < 6u32 {
+        fail .InvalidHeaderLength { length: chunk_len }
+    }
+    let chunk_len_u64: u64 = chunk_len.to_u64()
+    if end - (start + 8u64) < chunk_len_u64 {
+        fail .UnexpectedEof { at: start + 8u64 }
+    }
+    let fmt_raw: u16 = std.bytes.load_u16_be(bytes, start + 8u64)
+    let track_count: u16 = std.bytes.load_u16_be(bytes, start + 10u64)
+    let timing_raw: u16 = std.bytes.load_u16_be(bytes, start + 12u64)
+
+    let format: Format = Format.from_u16(fmt_raw)?
+    let timing: Timing = Timing.from_u16(timing_raw)?
+
+    PeekedHeader {
+        header: Header { format, timing },
+        track_count,
+        tracks_offset: start + 8u64 + chunk_len_u64,
+        smf_end: end,
+        header_chunk_len: chunk_len,
+        is_rmid,
+    }
+}
+
+/// Zero-allocation boolean validator for SMF (`.mid` or `RIFF`/`RMID`) headers.
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn validate_smf_header(bytes: [u8]) -> bool {
+    let r: Result<PeekedHeader, MidiError> = try peek_smf_header(bytes)
+    r.is_ok()
+}
