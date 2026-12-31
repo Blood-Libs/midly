@@ -2,6 +2,13 @@
 
 All notable changes to `midly` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Zero-`sret`, trap-free SMF track parser (`smf.blood`):** replaced per-event `parse_track_event_at` `sret` decoding with tight `@overflow(wrap)` `parse_track_chunk_lenient` and `parse_track_chunk_strict` loops over track subslices, featuring a `pos <= n - 4` 4-byte fast path (`51/51 PROVED, 0 CHECKED` traps in `parse_track_chunk_lenient`), unrolled 1-byte VLQ delta fast path, register running-status (`rs: u8`), single-dispatch Channel Voice decoding, out-of-line zero-`sret` meta/SysEx pushers, and `Vec.with_capacity<TrackEvent>((n >> 2) + 4)` pre-allocation (eliminating per-track reallocations while trimming over-allocation).
+- **Inlined MIDI primitives & bulk payload copy (`primitive.blood`, `event.blood`):** added `@inline(always)` to `u4`/`u7`/`u14`/`u15`/`u24`/`u28`/`Format`/`Fps`/`MidiMessage` helpers, unrolled 1-byte VLQ fast path in `read_vlq`/`read_vlq_lenient`, `std.bytes.load_u32_be` in `tag_eq4`, and bulk `Bytes.push_bytes` + `into_vec` in `copy_slice_to_vec`.
+- **Verification:** `blood profile midly --prove` improved from `226 proved, 58 checked (89.5% loop-proved)` to `322 proved, 43 checked (94.4% loop-proved)`; VM BIR benchmark steps reduced `16.09M → 8.73M` (`1.84×` total, `~3.5×` inside `midly.parse`) with bit-exact parity; 0 `unsafe`, `caps: []`, 24/24 tests passing.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

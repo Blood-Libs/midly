@@ -22,6 +22,7 @@ pub enum MidiMessage {
 }
 
 /// Expected number of 7-bit data bytes (`1` or `2`) for a Channel Voice status (`0x80..=0xEF`), or `0` otherwise.
+@inline(always)
 pub fn MidiMessage.data_len_for_status(status: u8) -> u64 {
     let hi: u8 = status >> 4u8
     match hi {
@@ -37,6 +38,7 @@ pub fn MidiMessage.data_len_for_status(status: u8) -> u64 {
 }
 
 /// High status nibble (`0x8..=0xE`) for a `MidiMessage`.
+@inline(always)
 pub fn MidiMessage.status_nibble(m: MidiMessage) -> u8 {
     match m {
         .NoteOff { .. } => 0x8u8,
@@ -50,11 +52,13 @@ pub fn MidiMessage.status_nibble(m: MidiMessage) -> u8 {
 }
 
 /// Status byte (`(status_nibble << 4) | channel`) for a channel and message.
+@inline(always)
 pub fn MidiMessage.status_byte(m: MidiMessage, channel: u4) -> u8 {
     (m.status_nibble() << 4u8) | channel.as_int()
 }
 
 /// Construct `(channel, MidiMessage)` from a validated status (`0x80..=0xEF`) and up to 2 `u7` data bytes.
+@inline(always)
 pub fn MidiMessage.from_status_and_data(status: u8, d0: u7, d1: u7) -> (u4, MidiMessage) fails { MidiError } {
     let ch: u4 = u4.new(status)
     let hi: u8 = status >> 4u8
@@ -146,13 +150,16 @@ pub enum MetaMessage {
     Unknown(u8, Vec<u8>),
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn copy_slice_to_vec(bytes: [u8], from: u64, to: u64) -> Vec<u8> {
     let len: u64 = to - from
-    let out: Vec<u8> = Vec.with_capacity<u8>(len)
-    for i in from..to {
-        out.push(bytes[i])
+    if len == 0u64 {
+        return Vec.new<u8>()
     }
-    out
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(bytes[from..to])
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn write_varlen_payload(mut out: std.bytes.Bytes, data: [u8]) fails { MidiError } {
@@ -267,135 +274,357 @@ pub fn MetaMessage.write_into(m: MetaMessage, mut out: std.bytes.Bytes) fails { 
     }
 }
 
-/// Decode a `MetaMessage` starting at `at` (the meta type byte immediately after `0xFF`) within `bytes[..limit]`.
-/// Returns `(meta, next_offset)`.
-priv fn parse_meta_at(bytes: [u8], at: u64, limit: u64, strict: bool) -> (MetaMessage, u64) fails { MidiError } {
-    if at >= limit {
-        fail .UnexpectedEof { at }
+/// Fast lenient meta-event decoder: parses meta event at `pos` inside `track`, pushes directly
+/// into `events`, advances `pos`, and returns `true` on success or `false` on EOF. Zero `sret`.
+@overflow(wrap)
+priv fn parse_meta_push_lenient(
+    track: [u8],
+    mut pos: u64,
+    delta_raw: u32,
+    mut events: Vec<TrackEvent>,
+) -> bool {
+    let n: u64 = track.len()
+    if pos >= n {
+        return false
     }
-    let kind: u8 = bytes[at]
-    let len_res: VlqRead = if strict {
-        read_vlq(bytes[0u64..limit], at + 1u64)?
+    let kind: u8 = track[pos]
+    pos = pos + 1u64
+    if pos >= n {
+        return false
+    }
+    // Inline lenient VLQ length with 1-byte fast path
+    let b0: u8 = track[pos]
+    pos = pos + 1u64
+    let declared_len: u64 = if b0 < 0x80u8 {
+        b0.to_u64()
     } else {
-        read_vlq_lenient(bytes[0u64..limit], at + 1u64)?
+        let acc: u32 = (b0 & 0x7Fu8).to_u32()
+        if pos < n {
+            let b1: u8 = track[pos]
+            pos = pos + 1u64
+            acc = (acc << 7u32) | (b1 & 0x7Fu8).to_u32()
+            if b1 >= 0x80u8 && pos < n {
+                let b2: u8 = track[pos]
+                pos = pos + 1u64
+                acc = (acc << 7u32) | (b2 & 0x7Fu8).to_u32()
+                if b2 >= 0x80u8 && pos < n {
+                    let b3: u8 = track[pos]
+                    pos = pos + 1u64
+                    acc = (acc << 7u32) | (b3 & 0x7Fu8).to_u32()
+                }
+            }
+        }
+        acc.to_u64()
     }
-    let payload_start: u64 = at + 1u64 + len_res.bytes_read
-    let declared_len: u64 = len_res.value.as_int().to_u64()
-    let avail: u64 = limit - payload_start
-    if declared_len > avail && strict {
-        fail .UnexpectedEof { at: payload_start }
-    }
+    let payload_start: u64 = pos
+    let avail: u64 = n - payload_start
     let payload_len: u64 = if declared_len <= avail { declared_len } else { avail }
     let payload_end: u64 = payload_start + payload_len
 
     let meta: MetaMessage = match kind {
-        0x00u8 => {
-            if payload_len == 0u64 {
-                .TrackNumber(.None)
-            } else if payload_len == 2u64 || (!strict && payload_len >= 2u64) {
-                .TrackNumber(.Some(std.bytes.load_u16_be(bytes, payload_start)))
-            } else if strict {
-                fail .InvalidMetaEvent { kind, at }
-            } else {
-                .TrackNumber(.None)
-            }
-        }
-        0x01u8 => .Text(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x02u8 => .Copyright(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x03u8 => .TrackName(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x04u8 => .InstrumentName(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x05u8 => .Lyric(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x06u8 => .Marker(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x07u8 => .CuePoint(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x08u8 => .ProgramName(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x09u8 => .DeviceName(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        0x20u8 => {
-            if payload_len == 1u64 || (!strict && payload_len >= 1u64) {
-                let raw_ch: u8 = bytes[payload_start]
-                if strict && raw_ch > 15u8 {
-                    fail .InvalidMetaEvent { kind, at }
-                }
-                .MidiChannel(u4.new(raw_ch))
-            } else if strict {
-                fail .InvalidMetaEvent { kind, at }
-            } else {
-                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
-            }
-        }
-        0x21u8 => {
-            if payload_len == 1u64 || (!strict && payload_len >= 1u64) {
-                let raw_port: u8 = bytes[payload_start]
-                if strict && raw_port > 127u8 {
-                    fail .InvalidMetaEvent { kind, at }
-                }
-                .MidiPort(u7.new(raw_port))
-            } else if strict {
-                fail .InvalidMetaEvent { kind, at }
-            } else {
-                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
-            }
-        }
-        0x2Fu8 => {
-            if strict && payload_len != 0u64 {
-                fail .InvalidMetaEvent { kind, at }
-            }
-            .EndOfTrack
-        }
+        0x2Fu8 => .EndOfTrack,
         0x51u8 => {
-            if payload_len == 3u64 || (!strict && payload_len >= 3u64) {
-                let us: u32 = std.bytes.load_u24_be(bytes, payload_start)
-                .Tempo(u24.new(us))
-            } else if strict {
-                fail .InvalidMetaEvent { kind, at }
+            if payload_len >= 3u64 {
+                let us: u32 = (track[payload_start].to_u32() << 16u32)
+                    | (track[payload_start + 1u64].to_u32() << 8u32)
+                    | track[payload_start + 2u64].to_u32()
+                .Tempo(u24 { value: us })
             } else {
-                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
-            }
-        }
-        0x54u8 => {
-            if payload_len == 5u64 || (!strict && payload_len >= 5u64) {
-                let parsed: Result<SmpteTime, MidiError> = try SmpteTime.from_bytes(bytes, payload_start)
-                match parsed {
-                    .Ok(smpte) => .SmpteOffset(smpte),
-                    .Err(err) => {
-                        if strict {
-                            fail err
-                        }
-                        .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
-                    }
-                }
-            } else if strict {
-                fail .InvalidMetaEvent { kind, at }
-            } else {
-                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+                .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end))
             }
         }
         0x58u8 => {
-            if payload_len == 4u64 || (!strict && payload_len >= 4u64) {
+            if payload_len >= 4u64 {
                 .TimeSignature(
-                    bytes[payload_start],
-                    bytes[payload_start + 1u64],
-                    bytes[payload_start + 2u64],
-                    bytes[payload_start + 3u64],
+                    track[payload_start],
+                    track[payload_start + 1u64],
+                    track[payload_start + 2u64],
+                    track[payload_start + 3u64],
                 )
-            } else if strict {
-                fail .InvalidMetaEvent { kind, at }
             } else {
-                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+                .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end))
             }
         }
         0x59u8 => {
-            if payload_len == 2u64 || (!strict && payload_len >= 2u64) {
-                .KeySignature(bytes[payload_start].to_i8(), bytes[payload_start + 1u64] != 0u8)
-            } else if strict {
-                fail .InvalidMetaEvent { kind, at }
+            if payload_len >= 2u64 {
+                .KeySignature(track[payload_start].to_i8(), track[payload_start + 1u64] != 0u8)
             } else {
-                .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end))
+                .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end))
             }
         }
-        0x7Fu8 => .SequencerSpecific(copy_slice_to_vec(bytes, payload_start, payload_end)),
-        _ => .Unknown(kind, copy_slice_to_vec(bytes, payload_start, payload_end)),
+        0x03u8 => .TrackName(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x05u8 => .Lyric(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x01u8 => .Text(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x02u8 => .Copyright(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x04u8 => .InstrumentName(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x06u8 => .Marker(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x07u8 => .CuePoint(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x08u8 => .ProgramName(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x09u8 => .DeviceName(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x20u8 => {
+            if payload_len >= 1u64 {
+                .MidiChannel(u4 { value: track[payload_start] & 0x0Fu8 })
+            } else {
+                .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end))
+            }
+        }
+        0x21u8 => {
+            if payload_len >= 1u64 {
+                .MidiPort(u7 { value: track[payload_start] & 0x7Fu8 })
+            } else {
+                .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end))
+            }
+        }
+        0x00u8 => {
+            if payload_len >= 2u64 {
+                let tn: u16 = (track[payload_start].to_u16() << 8u16) | track[payload_start + 1u64].to_u16()
+                .TrackNumber(.Some(tn))
+            } else {
+                .TrackNumber(.None)
+            }
+        }
+        0x54u8 => {
+            if payload_len >= 5u64 {
+                let parsed: Result<SmpteTime, MidiError> = try SmpteTime.from_bytes(track, payload_start)
+                match parsed {
+                    .Ok(smpte) => .SmpteOffset(smpte),
+                    .Err(_) => .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end)),
+                }
+            } else {
+                .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end))
+            }
+        }
+        0x7Fu8 => .SequencerSpecific(copy_slice_to_vec(track, payload_start, payload_end)),
+        _ => .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end)),
     }
-    (move meta, payload_end)
+    pos = payload_end
+    events.push(TrackEvent {
+        delta: u28 { value: delta_raw },
+        kind: .Meta(move meta),
+    })
+    true
+}
+
+/// Fast lenient SysEx (`0xF0`) / Escape (`0xF7`) decoder: pushes directly into `events`. Zero `sret`.
+@overflow(wrap)
+priv fn parse_sysex_push_lenient(
+    track: [u8],
+    mut pos: u64,
+    status: u8,
+    delta_raw: u32,
+    mut events: Vec<TrackEvent>,
+) -> bool {
+    let n: u64 = track.len()
+    if pos >= n {
+        return false
+    }
+    let b0: u8 = track[pos]
+    pos = pos + 1u64
+    let declared_len: u64 = if b0 < 0x80u8 {
+        b0.to_u64()
+    } else {
+        let acc: u32 = (b0 & 0x7Fu8).to_u32()
+        if pos < n {
+            let b1: u8 = track[pos]
+            pos = pos + 1u64
+            acc = (acc << 7u32) | (b1 & 0x7Fu8).to_u32()
+            if b1 >= 0x80u8 && pos < n {
+                let b2: u8 = track[pos]
+                pos = pos + 1u64
+                acc = (acc << 7u32) | (b2 & 0x7Fu8).to_u32()
+                if b2 >= 0x80u8 && pos < n {
+                    let b3: u8 = track[pos]
+                    pos = pos + 1u64
+                    acc = (acc << 7u32) | (b3 & 0x7Fu8).to_u32()
+                }
+            }
+        }
+        acc.to_u64()
+    }
+    let data_start: u64 = pos
+    let avail: u64 = n - data_start
+    let actual_len: u64 = if declared_len <= avail { declared_len } else { avail }
+    let data_end: u64 = data_start + actual_len
+    let payload: Vec<u8> = copy_slice_to_vec(track, data_start, data_end)
+    pos = data_end
+    let kind: TrackEventKind = if status == 0xF0u8 {
+        .SysEx(move payload)
+    } else {
+        .Escape(move payload)
+    }
+    events.push(TrackEvent {
+        delta: u28 { value: delta_raw },
+        kind: move kind,
+    })
+    true
+}
+
+/// Strict meta-event decoder: validates SMF 1.0 conformance, pushes into `events`, advances `pos`,
+/// and returns `true` iff this event was `MetaMessage.EndOfTrack`.
+@overflow(wrap)
+priv fn parse_meta_push_strict(
+    track: [u8],
+    base: u64,
+    mut pos: u64,
+    delta_raw: u32,
+    mut events: Vec<TrackEvent>,
+) -> bool fails { MidiError } {
+    let n: u64 = track.len()
+    if pos >= n {
+        fail .UnexpectedEof { at: base + pos }
+    }
+    let kind_pos: u64 = pos
+    let kind: u8 = track[pos]
+    pos = pos + 1u64
+    let len_res: VlqRead = match try read_vlq(track, pos) {
+        .Ok(v) => v,
+        .Err(.UnexpectedEof { at }) => fail .UnexpectedEof { at: base + at },
+        .Err(.InvalidVlq { at }) => fail .InvalidVlq { at: base + at },
+        .Err(e) => fail e,
+    }
+    let payload_start: u64 = pos + len_res.bytes_read
+    let declared_len: u64 = len_res.value.as_int().to_u64()
+    if declared_len > n - payload_start {
+        fail .UnexpectedEof { at: base + payload_start }
+    }
+    let payload_end: u64 = payload_start + declared_len
+    let is_eot: bool = false
+
+    let meta: MetaMessage = match kind {
+        0x00u8 => {
+            if declared_len == 0u64 {
+                .TrackNumber(.None)
+            } else if declared_len == 2u64 {
+                let tn: u16 = (track[payload_start].to_u16() << 8u16) | track[payload_start + 1u64].to_u16()
+                .TrackNumber(.Some(tn))
+            } else {
+                fail .InvalidMetaEvent { kind, at: base + kind_pos }
+            }
+        }
+        0x01u8 => .Text(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x02u8 => .Copyright(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x03u8 => .TrackName(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x04u8 => .InstrumentName(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x05u8 => .Lyric(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x06u8 => .Marker(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x07u8 => .CuePoint(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x08u8 => .ProgramName(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x09u8 => .DeviceName(copy_slice_to_vec(track, payload_start, payload_end)),
+        0x20u8 => {
+            if declared_len == 1u64 {
+                let raw_ch: u8 = track[payload_start]
+                if raw_ch > 15u8 {
+                    fail .InvalidMetaEvent { kind, at: base + kind_pos }
+                }
+                .MidiChannel(u4 { value: raw_ch })
+            } else {
+                fail .InvalidMetaEvent { kind, at: base + kind_pos }
+            }
+        }
+        0x21u8 => {
+            if declared_len == 1u64 {
+                let raw_port: u8 = track[payload_start]
+                if raw_port > 127u8 {
+                    fail .InvalidMetaEvent { kind, at: base + kind_pos }
+                }
+                .MidiPort(u7 { value: raw_port })
+            } else {
+                fail .InvalidMetaEvent { kind, at: base + kind_pos }
+            }
+        }
+        0x2Fu8 => {
+            if declared_len != 0u64 {
+                fail .InvalidMetaEvent { kind, at: base + kind_pos }
+            }
+            is_eot = true
+            .EndOfTrack
+        }
+        0x51u8 => {
+            if declared_len == 3u64 {
+                let us: u32 = (track[payload_start].to_u32() << 16u32)
+                    | (track[payload_start + 1u64].to_u32() << 8u32)
+                    | track[payload_start + 2u64].to_u32()
+                .Tempo(u24 { value: us })
+            } else {
+                fail .InvalidMetaEvent { kind, at: base + kind_pos }
+            }
+        }
+        0x54u8 => {
+            if declared_len == 5u64 {
+                match try SmpteTime.from_bytes(track, payload_start) {
+                    .Ok(smpte) => .SmpteOffset(smpte),
+                    .Err(.InvalidSmpteTime { at }) => fail .InvalidSmpteTime { at: base + at },
+                    .Err(.UnexpectedEof { at }) => fail .UnexpectedEof { at: base + at },
+                    .Err(e) => fail e,
+                }
+            } else {
+                fail .InvalidMetaEvent { kind, at: base + kind_pos }
+            }
+        }
+        0x58u8 => {
+            if declared_len == 4u64 {
+                .TimeSignature(
+                    track[payload_start],
+                    track[payload_start + 1u64],
+                    track[payload_start + 2u64],
+                    track[payload_start + 3u64],
+                )
+            } else {
+                fail .InvalidMetaEvent { kind, at: base + kind_pos }
+            }
+        }
+        0x59u8 => {
+            if declared_len == 2u64 {
+                .KeySignature(track[payload_start].to_i8(), track[payload_start + 1u64] != 0u8)
+            } else {
+                fail .InvalidMetaEvent { kind, at: base + kind_pos }
+            }
+        }
+        0x7Fu8 => .SequencerSpecific(copy_slice_to_vec(track, payload_start, payload_end)),
+        _ => .Unknown(kind, copy_slice_to_vec(track, payload_start, payload_end)),
+    }
+    pos = payload_end
+    events.push(TrackEvent {
+        delta: u28 { value: delta_raw },
+        kind: .Meta(move meta),
+    })
+    is_eot
+}
+
+/// Strict SysEx (`0xF0`) / Escape (`0xF7`) decoder: validates bounds and pushes directly into `events`.
+@overflow(wrap)
+priv fn parse_sysex_push_strict(
+    track: [u8],
+    base: u64,
+    mut pos: u64,
+    status: u8,
+    delta_raw: u32,
+    mut events: Vec<TrackEvent>,
+) fails { MidiError } {
+    let n: u64 = track.len()
+    let len_res: VlqRead = match try read_vlq(track, pos) {
+        .Ok(v) => v,
+        .Err(.UnexpectedEof { at }) => fail .UnexpectedEof { at: base + at },
+        .Err(.InvalidVlq { at }) => fail .InvalidVlq { at: base + at },
+        .Err(e) => fail e,
+    }
+    let data_start: u64 = pos + len_res.bytes_read
+    let declared_len: u64 = len_res.value.as_int().to_u64()
+    if declared_len > n - data_start {
+        fail .UnexpectedEof { at: base + data_start }
+    }
+    let data_end: u64 = data_start + declared_len
+    let payload: Vec<u8> = copy_slice_to_vec(track, data_start, data_end)
+    pos = data_end
+    let kind: TrackEventKind = if status == 0xF0u8 {
+        .SysEx(move payload)
+    } else {
+        .Escape(move payload)
+    }
+    events.push(TrackEvent {
+        delta: u28 { value: delta_raw },
+        kind: move kind,
+    })
 }
 
 /// Kind of event stored inside an SMF `MTrk` chunk.
@@ -445,104 +674,6 @@ pub struct TrackEvent {
     pub delta: u28,
     /// Event payload.
     pub kind: TrackEventKind,
-}
-
-/// Decode one `TrackEvent` from `bytes[at..limit]`, updating `running_status`.
-/// Returns `(event, next_offset)`.
-priv fn parse_track_event_at(
-    bytes: [u8],
-    at: u64,
-    limit: u64,
-    mut running_status: Option<u8>,
-    strict: bool,
-) -> (TrackEvent, u64) fails { MidiError } {
-    let delta_res: VlqRead = if strict {
-        read_vlq(bytes[0u64..limit], at)?
-    } else {
-        read_vlq_lenient(bytes[0u64..limit], at)?
-    }
-    let pos: u64 = at + delta_res.bytes_read
-    if pos >= limit {
-        fail .UnexpectedEof { at: pos }
-    }
-    let first: u8 = bytes[pos]
-    let status: u8 = if first < 0x80u8 {
-        let .Some(rs) = running_status else {
-            fail .InvalidStatus { byte: first, at: pos }
-        }
-        rs
-    } else {
-        pos += 1u64
-        first
-    }
-
-    if status >= 0x80u8 && status <= 0xEFu8 {
-        running_status = .Some(status)
-        let dlen: u64 = MidiMessage.data_len_for_status(status)
-        if limit - pos < dlen {
-            fail .UnexpectedEof { at: pos }
-        }
-        let b0: u8 = bytes[pos]
-        if b0 >= 0x80u8 {
-            fail .InvalidDataByte { byte: b0, at: pos }
-        }
-        let d0: u7 = u7.new(b0)
-        let d1: u7 = if dlen == 2u64 {
-            let b1: u8 = bytes[pos + 1u64]
-            if b1 >= 0x80u8 {
-                fail .InvalidDataByte { byte: b1, at: pos + 1u64 }
-            }
-            u7.new(b1)
-        } else {
-            u7.new(0u8)
-        }
-        let pair: (u4, MidiMessage) = MidiMessage.from_status_and_data(status, d0, d1)?
-        let ev: TrackEvent = TrackEvent {
-            delta: delta_res.value,
-            kind: .Midi { channel: pair.0, message: pair.1 },
-        }
-        return (move ev, pos + dlen)
-    }
-
-    if status == 0xFFu8 {
-        running_status = .None
-        let meta_res: (MetaMessage, u64) = parse_meta_at(bytes, pos, limit, strict)?
-        let ev: TrackEvent = TrackEvent {
-            delta: delta_res.value,
-            kind: .Meta(move meta_res.0),
-        }
-        return (move ev, meta_res.1)
-    }
-
-    if status == 0xF0u8 || status == 0xF7u8 {
-        running_status = .None
-        let len_res: VlqRead = if strict {
-            read_vlq(bytes[0u64..limit], pos)?
-        } else {
-            read_vlq_lenient(bytes[0u64..limit], pos)?
-        }
-        let data_start: u64 = pos + len_res.bytes_read
-        let declared_len: u64 = len_res.value.as_int().to_u64()
-        let avail: u64 = limit - data_start
-        if declared_len > avail && strict {
-            fail .UnexpectedEof { at: data_start }
-        }
-        let actual_len: u64 = if declared_len <= avail { declared_len } else { avail }
-        let payload: Vec<u8> = copy_slice_to_vec(bytes, data_start, data_start + actual_len)
-        let kind: TrackEventKind = if status == 0xF0u8 {
-            .SysEx(move payload)
-        } else {
-            .Escape(move payload)
-        }
-        let ev: TrackEvent = TrackEvent {
-            delta: delta_res.value,
-            kind: move kind,
-        }
-        return (move ev, data_start + actual_len)
-    }
-
-    // 0xF1..=0xF6 (System Common) and 0xF8..=0xFE (System Realtime) are disallowed in SMF tracks
-    fail .InvalidStatus { byte: status, at: pos }
 }
 
 /// Encode a single `TrackEvent` into `out`.

@@ -19,42 +19,431 @@ pub fn Smf.new(header: Header) -> Smf {
     }
 }
 
-priv fn parse_track_chunk(bytes: [u8], start: u64, end: u64, track_idx: u64, strict: bool) -> Vec<TrackEvent> fails { MidiError } {
-    let est: u64 = (end - start) / 3u64
+/// Tight zero-`sret` lenient track parser (`midly.parse` / `parse_lenient` hot path):
+/// unrolled 1-byte VLQ fast path, register running-status (`0` = none), single-dispatch
+/// Channel Voice decoding, and zero error-handling overhead per event.
+@overflow(wrap)
+priv fn parse_track_chunk_lenient(bytes: [u8], start: u64, end: u64) -> Vec<TrackEvent> {
+    if start > end || end > bytes.len() {
+        return Vec.new<TrackEvent>()
+    }
+    let track: [u8] = bytes[start..end]
+    let n: u64 = track.len()
+    let est: u64 = (n >> 2u64) + 4u64
     let events: Vec<TrackEvent> = Vec.with_capacity<TrackEvent>(est)
-    let pos: u64 = start
-    let running_status: Option<u8> = .None
-    let saw_eot: bool = false
+    let pos: u64 = 0u64
+    let rs: u8 = 0u8
 
-    while pos < end {
-        let res: Result<(TrackEvent, u64), MidiError> = try parse_track_event_at(bytes, pos, end, mut running_status, strict)
-        match res {
-            .Ok(pair) => {
-                let ev: TrackEvent = pair.0
-                let next_pos: u64 = pair.1
-                if ev.kind is .Meta(.EndOfTrack) {
-                    saw_eot = true
+    // Fast path while at least 4 bytes remain: `pos <= n - 4` statically proves all 4
+    // byte loads trap-free (`0 CHECKED` traps) with 1 cursor update per event.
+    if n >= 4u64 {
+        let fast_end: u64 = n - 4u64
+        while pos <= fast_end {
+            let b0: u8 = track[pos]
+            if b0 < 0x80u8 {
+                let first: u8 = track[pos + 1u64]
+                if first < 0x80u8 {
+                    // Running status + 1-byte delta
+                    if rs == 0u8 {
+                        return events
+                    }
+                    let hi: u8 = rs & 0xF0u8
+                    if (hi & 0xE0u8) != 0xC0u8 {
+                        let d1: u8 = track[pos + 2u64]
+                        if d1 >= 0x80u8 {
+                            return events
+                        }
+                        pos = pos + 3u64
+                        let msg: MidiMessage = match hi {
+                            0x90u8 => .NoteOn { key: u7 { value: first }, vel: u7 { value: d1 } },
+                            0x80u8 => .NoteOff { key: u7 { value: first }, vel: u7 { value: d1 } },
+                            0xB0u8 => .Controller { controller: u7 { value: first }, value: u7 { value: d1 } },
+                            0xE0u8 => .PitchBend { bend: PitchBend { raw: u14 { value: (d1.to_u16() << 7u16) | first.to_u16() } } },
+                            _ => .Aftertouch { key: u7 { value: first }, vel: u7 { value: d1 } },
+                        }
+                        events.push(TrackEvent {
+                            delta: u28 { value: b0.to_u32() },
+                            kind: .Midi { channel: u4 { value: rs & 0x0Fu8 }, message: msg },
+                        })
+                        continue
+                    }
+                    pos = pos + 2u64
+                    let msg1: MidiMessage = if hi == 0xC0u8 {
+                        .ProgramChange { program: u7 { value: first } }
+                    } else {
+                        .ChannelAftertouch { vel: u7 { value: first } }
+                    }
+                    events.push(TrackEvent {
+                        delta: u28 { value: b0.to_u32() },
+                        kind: .Midi { channel: u4 { value: rs & 0x0Fu8 }, message: msg1 },
+                    })
+                    continue
+                } else if first < 0xF0u8 {
+                    // Explicit Channel Voice + 1-byte delta
+                    let d0: u8 = track[pos + 2u64]
+                    if d0 >= 0x80u8 {
+                        return events
+                    }
+                    rs = first
+                    let hi: u8 = first & 0xF0u8
+                    if (hi & 0xE0u8) != 0xC0u8 {
+                        let d1: u8 = track[pos + 3u64]
+                        if d1 >= 0x80u8 {
+                            return events
+                        }
+                        pos = pos + 4u64
+                        let msg: MidiMessage = match hi {
+                            0x90u8 => .NoteOn { key: u7 { value: d0 }, vel: u7 { value: d1 } },
+                            0x80u8 => .NoteOff { key: u7 { value: d0 }, vel: u7 { value: d1 } },
+                            0xB0u8 => .Controller { controller: u7 { value: d0 }, value: u7 { value: d1 } },
+                            0xE0u8 => .PitchBend { bend: PitchBend { raw: u14 { value: (d1.to_u16() << 7u16) | d0.to_u16() } } },
+                            _ => .Aftertouch { key: u7 { value: d0 }, vel: u7 { value: d1 } },
+                        }
+                        events.push(TrackEvent {
+                            delta: u28 { value: b0.to_u32() },
+                            kind: .Midi { channel: u4 { value: first & 0x0Fu8 }, message: msg },
+                        })
+                        continue
+                    }
+                    pos = pos + 3u64
+                    let msg1: MidiMessage = if hi == 0xC0u8 {
+                        .ProgramChange { program: u7 { value: d0 } }
+                    } else {
+                        .ChannelAftertouch { vel: u7 { value: d0 } }
+                    }
+                    events.push(TrackEvent {
+                        delta: u28 { value: b0.to_u32() },
+                        kind: .Midi { channel: u4 { value: first & 0x0Fu8 }, message: msg1 },
+                    })
+                    continue
                 } else {
-                    saw_eot = false
+                    // Non-channel event (Meta / SysEx / Escape) with 1-byte delta
+                    rs = 0u8
+                    pos = pos + 2u64
+                    if first == 0xFFu8 {
+                        if !parse_meta_push_lenient(track, mut pos, b0.to_u32(), mut events) {
+                            return events
+                        }
+                        continue
+                    } else if first == 0xF0u8 || first == 0xF7u8 {
+                        if !parse_sysex_push_lenient(track, mut pos, first, b0.to_u32(), mut events) {
+                            return events
+                        }
+                        continue
+                    } else {
+                        return events
+                    }
                 }
-                events.push(move ev)
-                if next_pos <= pos {
-                    // Defensive progress guarantee against any zero-advance anomaly
-                    break
-                }
-                pos = next_pos
             }
-            .Err(err) => {
-                if strict {
-                    fail err
+
+            // Multi-byte VLQ delta: all up to 4 bytes are guaranteed < n since pos <= n - 4
+            let b1: u8 = track[pos + 1u64]
+            let acc: u32 = (((b0 & 0x7Fu8).to_u32()) << 7u32) | (b1 & 0x7Fu8).to_u32()
+            if b1 < 0x80u8 {
+                pos = pos + 2u64
+            } else {
+                let b2: u8 = track[pos + 2u64]
+                acc = (acc << 7u32) | (b2 & 0x7Fu8).to_u32()
+                if b2 < 0x80u8 {
+                    pos = pos + 3u64
+                } else {
+                    let b3: u8 = track[pos + 3u64]
+                    acc = (acc << 7u32) | (b3 & 0x7Fu8).to_u32()
+                    pos = pos + 4u64
                 }
-                // Lenient mode: stop reading corrupted tail of this track cleanly
-                break
             }
+            if pos >= n {
+                return events
+            }
+            let first: u8 = track[pos]
+            let status: u8 = 0u8
+            let d0_byte: u8 = 0u8
+            if first < 0x80u8 {
+                if rs == 0u8 {
+                    return events
+                }
+                status = rs
+                d0_byte = first
+                pos = pos + 1u64
+            } else if first < 0xF0u8 {
+                status = first
+                rs = first
+                pos = pos + 1u64
+                if pos >= n {
+                    return events
+                }
+                d0_byte = track[pos]
+                if d0_byte >= 0x80u8 {
+                    return events
+                }
+                pos = pos + 1u64
+            } else {
+                rs = 0u8
+                pos = pos + 1u64
+                if first == 0xFFu8 {
+                    if !parse_meta_push_lenient(track, mut pos, acc, mut events) {
+                        return events
+                    }
+                    continue
+                } else if first == 0xF0u8 || first == 0xF7u8 {
+                    if !parse_sysex_push_lenient(track, mut pos, first, acc, mut events) {
+                        return events
+                    }
+                    continue
+                } else {
+                    return events
+                }
+            }
+            let hi: u8 = status & 0xF0u8
+            let d1_byte: u8 = 0u8
+            if (hi & 0xE0u8) != 0xC0u8 {
+                if pos >= n {
+                    return events
+                }
+                d1_byte = track[pos]
+                if d1_byte >= 0x80u8 {
+                    return events
+                }
+                pos = pos + 1u64
+            }
+            let msg: MidiMessage = match hi {
+                0x90u8 => .NoteOn { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+                0x80u8 => .NoteOff { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+                0xB0u8 => .Controller { controller: u7 { value: d0_byte }, value: u7 { value: d1_byte } },
+                0xE0u8 => .PitchBend { bend: PitchBend { raw: u14 { value: (d1_byte.to_u16() << 7u16) | d0_byte.to_u16() } } },
+                0xC0u8 => .ProgramChange { program: u7 { value: d0_byte } },
+                0xA0u8 => .Aftertouch { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+                _ => .ChannelAftertouch { vel: u7 { value: d0_byte } },
+            }
+            events.push(TrackEvent {
+                delta: u28 { value: acc },
+                kind: .Midi { channel: u4 { value: status & 0x0Fu8 }, message: msg },
+            })
         }
     }
 
-    if strict && !saw_eot {
+    // Tail loop for the final < 4 bytes of the track (e.g. `00 FF 2F 00` EndOfTrack or short last event)
+    while pos < n {
+        // 1. Inline VLQ delta with 1-byte fast path (>90% of MIDI deltas are < 0x80)
+        let b0: u8 = track[pos]
+        pos = pos + 1u64
+        let delta_raw: u32 = if b0 < 0x80u8 {
+            b0.to_u32()
+        } else {
+            let acc: u32 = (b0 & 0x7Fu8).to_u32()
+            if pos < n {
+                let b1: u8 = track[pos]
+                pos = pos + 1u64
+                acc = (acc << 7u32) | (b1 & 0x7Fu8).to_u32()
+                if b1 >= 0x80u8 && pos < n {
+                    let b2: u8 = track[pos]
+                    pos = pos + 1u64
+                    acc = (acc << 7u32) | (b2 & 0x7Fu8).to_u32()
+                    if b2 >= 0x80u8 && pos < n {
+                        let b3: u8 = track[pos]
+                        pos = pos + 1u64
+                        acc = (acc << 7u32) | (b3 & 0x7Fu8).to_u32()
+                    }
+                }
+            }
+            acc
+        }
+
+        if pos >= n {
+            break
+        }
+
+        // 2. Running status / explicit Channel Voice fast path
+        let first: u8 = track[pos]
+        let status: u8 = 0u8
+        let d0_byte: u8 = 0u8
+        if first < 0x80u8 {
+            // Running status: `first` is already validated `< 0x80` and IS `d0`.
+            if rs == 0u8 {
+                break
+            }
+            status = rs
+            d0_byte = first
+            pos = pos + 1u64
+        } else if first < 0xF0u8 {
+            status = first
+            rs = first
+            pos = pos + 1u64
+            if pos >= n {
+                break
+            }
+            d0_byte = track[pos]
+            if d0_byte >= 0x80u8 {
+                break
+            }
+            pos = pos + 1u64
+        } else {
+            // Non-channel event: Meta (0xFF), SysEx (0xF0), Escape (0xF7), or invalid status
+            rs = 0u8
+            pos = pos + 1u64
+            if first == 0xFFu8 {
+                if !parse_meta_push_lenient(track, mut pos, delta_raw, mut events) {
+                    break
+                }
+                continue
+            } else if first == 0xF0u8 || first == 0xF7u8 {
+                if !parse_sysex_push_lenient(track, mut pos, first, delta_raw, mut events) {
+                    break
+                }
+                continue
+            } else {
+                break
+            }
+        }
+
+        // 3. Single-dispatch Channel Voice construction (`0xC`/`0xD` have 1 data byte; `0x8`/`0x9`/`0xA`/`0xB`/`0xE` have 2)
+        let hi: u8 = status >> 4u8
+        let d1_byte: u8 = 0u8
+        if (hi & 0xEu8) != 0xCu8 {
+            if pos >= n {
+                break
+            }
+            d1_byte = track[pos]
+            if d1_byte >= 0x80u8 {
+                break
+            }
+            pos = pos + 1u64
+        }
+        let msg: MidiMessage = match hi {
+            0x9u8 => .NoteOn { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+            0x8u8 => .NoteOff { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+            0xBu8 => .Controller { controller: u7 { value: d0_byte }, value: u7 { value: d1_byte } },
+            0xEu8 => .PitchBend { bend: PitchBend { raw: u14 { value: (d1_byte.to_u16() << 7u16) | d0_byte.to_u16() } } },
+            0xCu8 => .ProgramChange { program: u7 { value: d0_byte } },
+            0xAu8 => .Aftertouch { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+            _ => .ChannelAftertouch { vel: u7 { value: d0_byte } },
+        }
+        events.push(TrackEvent {
+            delta: u28 { value: delta_raw },
+            kind: .Midi { channel: u4 { value: status & 0x0Fu8 }, message: msg },
+        })
+    }
+
+    events
+}
+
+/// Tight strict track parser enforcing SMF 1.0 conformance with exact byte error offsets.
+@overflow(wrap)
+priv fn parse_track_chunk_strict(bytes: [u8], start: u64, end: u64, track_idx: u64) -> Vec<TrackEvent> fails { MidiError } {
+    let track: [u8] = bytes[start..end]
+    let n: u64 = track.len()
+    let est: u64 = (n >> 2u64) + 4u64
+    let events: Vec<TrackEvent> = Vec.with_capacity<TrackEvent>(est)
+    let pos: u64 = 0u64
+    let rs: u8 = 0u8
+    let saw_eot: bool = false
+
+    while pos < n {
+        let vlq_start: u64 = pos
+        let b0: u8 = track[pos]
+        pos = pos + 1u64
+        let delta_raw: u32 = if b0 < 0x80u8 {
+            b0.to_u32()
+        } else {
+            let acc: u32 = (b0 & 0x7Fu8).to_u32()
+            if pos >= n {
+                fail .InvalidVlq { at: start + vlq_start }
+            }
+            let b1: u8 = track[pos]
+            pos = pos + 1u64
+            acc = (acc << 7u32) | (b1 & 0x7Fu8).to_u32()
+            if b1 >= 0x80u8 {
+                if pos >= n {
+                    fail .InvalidVlq { at: start + vlq_start }
+                }
+                let b2: u8 = track[pos]
+                pos = pos + 1u64
+                acc = (acc << 7u32) | (b2 & 0x7Fu8).to_u32()
+                if b2 >= 0x80u8 {
+                    if pos >= n {
+                        fail .InvalidVlq { at: start + vlq_start }
+                    }
+                    let b3: u8 = track[pos]
+                    pos = pos + 1u64
+                    acc = (acc << 7u32) | (b3 & 0x7Fu8).to_u32()
+                    if b3 >= 0x80u8 {
+                        fail .InvalidVlq { at: start + vlq_start }
+                    }
+                }
+            }
+            acc
+        }
+
+        if pos >= n {
+            fail .UnexpectedEof { at: start + pos }
+        }
+
+        let first: u8 = track[pos]
+        let status: u8 = 0u8
+        let d0_byte: u8 = 0u8
+        if first < 0x80u8 {
+            if rs == 0u8 {
+                fail .InvalidStatus { byte: first, at: start + pos }
+            }
+            status = rs
+            d0_byte = first
+            pos = pos + 1u64
+        } else if first < 0xF0u8 {
+            status = first
+            rs = first
+            pos = pos + 1u64
+            if pos >= n {
+                fail .UnexpectedEof { at: start + pos }
+            }
+            d0_byte = track[pos]
+            if d0_byte >= 0x80u8 {
+                fail .InvalidDataByte { byte: d0_byte, at: start + pos }
+            }
+            pos = pos + 1u64
+        } else {
+            rs = 0u8
+            pos = pos + 1u64
+            if first == 0xFFu8 {
+                saw_eot = parse_meta_push_strict(track, start, mut pos, delta_raw, mut events)?
+                continue
+            } else if first == 0xF0u8 || first == 0xF7u8 {
+                saw_eot = false
+                parse_sysex_push_strict(track, start, mut pos, first, delta_raw, mut events)?
+                continue
+            } else {
+                fail .InvalidStatus { byte: first, at: start + pos }
+            }
+        }
+
+        let hi: u8 = status >> 4u8
+        let d1_byte: u8 = 0u8
+        if (hi & 0xEu8) != 0xCu8 {
+            if pos >= n {
+                fail .UnexpectedEof { at: start + pos - 1u64 }
+            }
+            d1_byte = track[pos]
+            if d1_byte >= 0x80u8 {
+                fail .InvalidDataByte { byte: d1_byte, at: start + pos }
+            }
+            pos = pos + 1u64
+        }
+        saw_eot = false
+        let msg: MidiMessage = match hi {
+            0x9u8 => .NoteOn { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+            0x8u8 => .NoteOff { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+            0xBu8 => .Controller { controller: u7 { value: d0_byte }, value: u7 { value: d1_byte } },
+            0xEu8 => .PitchBend { bend: PitchBend { raw: u14 { value: (d1_byte.to_u16() << 7u16) | d0_byte.to_u16() } } },
+            0xCu8 => .ProgramChange { program: u7 { value: d0_byte } },
+            0xAu8 => .Aftertouch { key: u7 { value: d0_byte }, vel: u7 { value: d1_byte } },
+            _ => .ChannelAftertouch { vel: u7 { value: d0_byte } },
+        }
+        events.push(TrackEvent {
+            delta: u28 { value: delta_raw },
+            kind: .Midi { channel: u4 { value: status & 0x0Fu8 }, message: msg },
+        })
+    }
+
+    if !saw_eot {
         fail .MissingEndOfTrack { track: track_idx }
     }
     events
@@ -67,6 +456,7 @@ priv fn parse_track_chunk(bytes: [u8], start: u64, end: u64, track_idx: u64, str
 ///   requires every track to end with `MetaMessage.EndOfTrack`, and rejects malformed VLQ/meta/events.
 /// - When `strict == false` (lenient, default): skips unknown chunks and duplicate headers,
 ///   tolerates missing `EndOfTrack` markers, mismatched header track counts, and truncated trailing chunks/events.
+@overflow(wrap)
 pub fn parse_with_mode(bytes: [u8], strict: bool) -> Smf fails { MidiError } {
     let peeked: PeekedHeader = peek_smf_header(bytes)?
     let end: u64 = peeked.smf_end
@@ -80,6 +470,7 @@ pub fn parse_with_mode(bytes: [u8], strict: bool) -> Smf fails { MidiError } {
             }
             break
         }
+        let chunk_tag: u32 = std.bytes.load_u32_be(bytes, pos)
         let chunk_len: u64 = std.bytes.load_u32_be(bytes, pos + 4u64).to_u64()
         let data_start: u64 = pos + 8u64
         let avail: u64 = end - data_start
@@ -89,12 +480,17 @@ pub fn parse_with_mode(bytes: [u8], strict: bool) -> Smf fails { MidiError } {
         let actual_len: u64 = if chunk_len <= avail { chunk_len } else { avail }
         let data_end: u64 = data_start + actual_len
 
-        if tag_eq4(bytes, pos, 0x4Du8, 0x54u8, 0x72u8, 0x6Bu8) {
+        if chunk_tag == 0x4D54_726Bu32 {
             // "MTrk"
-            let track_idx: u64 = tracks.len()
-            let track_events: Vec<TrackEvent> = parse_track_chunk(bytes, data_start, data_end, track_idx, strict)?
-            tracks.push(move track_events)
-        } else if tag_eq4(bytes, pos, 0x4Du8, 0x54u8, 0x68u8, 0x64u8) {
+            if strict {
+                let track_idx: u64 = tracks.len()
+                let track_events: Vec<TrackEvent> = parse_track_chunk_strict(bytes, data_start, data_end, track_idx)?
+                tracks.push(move track_events)
+            } else {
+                let track_events: Vec<TrackEvent> = parse_track_chunk_lenient(bytes, data_start, data_end)
+                tracks.push(move track_events)
+            }
+        } else if chunk_tag == 0x4D54_6864u32 {
             // Duplicate "MThd"
             if strict {
                 fail .DuplicateHeader { at: pos }
@@ -127,32 +523,38 @@ pub fn parse_with_mode(bytes: [u8], strict: bool) -> Smf fails { MidiError } {
 }
 
 /// Parse an SMF (`.mid` or `.rmi`) byte slice in lenient mode (default, matching `kovaxis/midly`).
+@inline(always)
 pub fn parse(bytes: [u8]) -> Smf fails { MidiError } {
     parse_with_mode(bytes, false)?
 }
 
 /// Parse an SMF (`.mid` or `.rmi`) byte slice in lenient mode, tolerating missing `EndOfTrack` markers
 /// and truncated trailing chunks/events.
+@inline(always)
 pub fn parse_lenient(bytes: [u8]) -> Smf fails { MidiError } {
     parse_with_mode(bytes, false)?
 }
 
 /// Parse an SMF (`.mid` or `.rmi`) byte slice in strict SMF 1.0 conformance mode.
+@inline(always)
 pub fn parse_strict(bytes: [u8]) -> Smf fails { MidiError } {
     parse_with_mode(bytes, true)?
 }
 
 /// Method alias for `parse`.
+@inline(always)
 pub fn Smf.parse(bytes: [u8]) -> Smf fails { MidiError } {
     parse(bytes)?
 }
 
 /// Method alias for `parse_strict`.
+@inline(always)
 pub fn Smf.parse_strict(bytes: [u8]) -> Smf fails { MidiError } {
     parse_strict(bytes)?
 }
 
 /// Method alias for `parse_lenient`.
+@inline(always)
 pub fn Smf.parse_lenient(bytes: [u8]) -> Smf fails { MidiError } {
     parse_lenient(bytes)?
 }

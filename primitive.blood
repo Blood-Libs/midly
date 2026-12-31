@@ -13,26 +13,31 @@ pub struct u4 {
 }
 
 /// Maximum value representable by `u4` (`15`).
+@inline(always)
 pub fn u4.max_value() -> u4 {
     u4 { value: 15u8 }
 }
 
 /// Lossily construct a `u4` by masking to the low 4 bits (`raw & 0x0F`).
+@inline(always)
 pub fn u4.new(raw: u8) -> u4 {
     u4 { value: raw & 0x0Fu8 }
 }
 
 /// Lossily construct a `u4` by masking to the low 4 bits.
+@inline(always)
 pub fn u4.from_lossy(raw: u8) -> u4 {
     u4 { value: raw & 0x0Fu8 }
 }
 
 /// Checked construction returning `.None` if `raw > 15`.
+@inline(always)
 pub fn u4.check(raw: u8) -> Option<u4> {
     if raw <= 15u8 { .Some(u4 { value: raw }) } else { .None }
 }
 
 /// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 15`.
+@inline(always)
 pub fn u4.from_checked(raw: u8) -> u4 fails { MidiError } {
     if raw <= 15u8 {
         u4 { value: raw }
@@ -42,11 +47,13 @@ pub fn u4.from_checked(raw: u8) -> u4 fails { MidiError } {
 }
 
 /// Unwrap the underlying `u8` value (`0..=15`).
+@inline(always)
 pub fn u4.as_int(v: u4) -> u8 {
     v.value
 }
 
 /// Unwrap the underlying `u8` value (`0..=15`).
+@inline(always)
 pub fn u4.as_u8(v: u4) -> u8 {
     v.value
 }
@@ -58,26 +65,31 @@ pub struct u7 {
 }
 
 /// Maximum value representable by `u7` (`127`).
+@inline(always)
 pub fn u7.max_value() -> u7 {
     u7 { value: 127u8 }
 }
 
 /// Lossily construct a `u7` by masking to the low 7 bits (`raw & 0x7F`).
+@inline(always)
 pub fn u7.new(raw: u8) -> u7 {
     u7 { value: raw & 0x7Fu8 }
 }
 
 /// Lossily construct a `u7` by masking to the low 7 bits.
+@inline(always)
 pub fn u7.from_lossy(raw: u8) -> u7 {
     u7 { value: raw & 0x7Fu8 }
 }
 
 /// Checked construction returning `.None` if `raw > 127`.
+@inline(always)
 pub fn u7.check(raw: u8) -> Option<u7> {
     if raw <= 127u8 { .Some(u7 { value: raw }) } else { .None }
 }
 
 /// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 127`.
+@inline(always)
 pub fn u7.from_checked(raw: u8) -> u7 fails { MidiError } {
     if raw <= 127u8 {
         u7 { value: raw }
@@ -87,11 +99,13 @@ pub fn u7.from_checked(raw: u8) -> u7 fails { MidiError } {
 }
 
 /// Unwrap the underlying `u8` value (`0..=127`).
+@inline(always)
 pub fn u7.as_int(v: u7) -> u8 {
     v.value
 }
 
 /// Unwrap the underlying `u8` value (`0..=127`).
+@inline(always)
 pub fn u7.as_u8(v: u7) -> u8 {
     v.value
 }
@@ -103,26 +117,31 @@ pub struct u14 {
 }
 
 /// Maximum value representable by `u14` (`16383` / `0x3FFF`).
+@inline(always)
 pub fn u14.max_value() -> u14 {
     u14 { value: 0x3FFFu16 }
 }
 
 /// Lossily construct a `u14` by masking to the low 14 bits (`raw & 0x3FFF`).
+@inline(always)
 pub fn u14.new(raw: u16) -> u14 {
     u14 { value: raw & 0x3FFFu16 }
 }
 
 /// Lossily construct a `u14` by masking to the low 14 bits.
+@inline(always)
 pub fn u14.from_lossy(raw: u16) -> u14 {
     u14 { value: raw & 0x3FFFu16 }
 }
 
 /// Checked construction returning `.None` if `raw > 16383`.
+@inline(always)
 pub fn u14.check(raw: u16) -> Option<u14> {
     if raw <= 0x3FFFu16 { .Some(u14 { value: raw }) } else { .None }
 }
 
 /// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 16383`.
+@inline(always)
 pub fn u14.from_checked(raw: u16) -> u14 fails { MidiError } {
     if raw <= 0x3FFFu16 {
         u14 { value: raw }
@@ -132,26 +151,31 @@ pub fn u14.from_checked(raw: u16) -> u14 fails { MidiError } {
 }
 
 /// Construct a `u14` from MIDI 7-bit LSB and MSB bytes (`(msb << 7) | lsb`).
+@inline(always)
 pub fn u14.from_lsb_msb(lsb: u7, msb: u7) -> u14 {
     u14 { value: (msb.value.to_u16() << 7u16) | lsb.value.to_u16() }
 }
 
 /// Extract the low 7-bit byte (LSB).
+@inline(always)
 pub fn u14.lsb(v: u14) -> u7 {
     u7 { value: (v.value & 0x7Fu16).to_u8() }
 }
 
 /// Extract the high 7-bit byte (MSB).
+@inline(always)
 pub fn u14.msb(v: u14) -> u7 {
     u7 { value: ((v.value >> 7u16) & 0x7Fu16).to_u8() }
 }
 
 /// Unwrap the underlying `u16` value (`0..=16383`).
+@inline(always)
 pub fn u14.as_int(v: u14) -> u16 {
     v.value
 }
 
 /// Unwrap the underlying `u16` value (`0..=16383`).
+@inline(always)
 pub fn u14.as_u16(v: u14) -> u16 {
     v.value
 }
@@ -163,26 +187,31 @@ pub struct u15 {
 }
 
 /// Maximum value representable by `u15` (`32767` / `0x7FFF`).
+@inline(always)
 pub fn u15.max_value() -> u15 {
     u15 { value: 0x7FFFu16 }
 }
 
 /// Lossily construct a `u15` by masking to the low 15 bits (`raw & 0x7FFF`).
+@inline(always)
 pub fn u15.new(raw: u16) -> u15 {
     u15 { value: raw & 0x7FFFu16 }
 }
 
 /// Lossily construct a `u15` by masking to the low 15 bits.
+@inline(always)
 pub fn u15.from_lossy(raw: u16) -> u15 {
     u15 { value: raw & 0x7FFFu16 }
 }
 
 /// Checked construction returning `.None` if `raw > 32767`.
+@inline(always)
 pub fn u15.check(raw: u16) -> Option<u15> {
     if raw <= 0x7FFFu16 { .Some(u15 { value: raw }) } else { .None }
 }
 
 /// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 32767`.
+@inline(always)
 pub fn u15.from_checked(raw: u16) -> u15 fails { MidiError } {
     if raw <= 0x7FFFu16 {
         u15 { value: raw }
@@ -192,11 +221,13 @@ pub fn u15.from_checked(raw: u16) -> u15 fails { MidiError } {
 }
 
 /// Unwrap the underlying `u16` value (`0..=32767`).
+@inline(always)
 pub fn u15.as_int(v: u15) -> u16 {
     v.value
 }
 
 /// Unwrap the underlying `u16` value (`0..=32767`).
+@inline(always)
 pub fn u15.as_u16(v: u15) -> u16 {
     v.value
 }
@@ -208,26 +239,31 @@ pub struct u24 {
 }
 
 /// Maximum value representable by `u24` (`16_777_215` / `0x00FF_FFFF`).
+@inline(always)
 pub fn u24.max_value() -> u24 {
     u24 { value: 0x00FF_FFFFu32 }
 }
 
 /// Lossily construct a `u24` by masking to the low 24 bits (`raw & 0x00FF_FFFF`).
+@inline(always)
 pub fn u24.new(raw: u32) -> u24 {
     u24 { value: raw & 0x00FF_FFFFu32 }
 }
 
 /// Lossily construct a `u24` by masking to the low 24 bits.
+@inline(always)
 pub fn u24.from_lossy(raw: u32) -> u24 {
     u24 { value: raw & 0x00FF_FFFFu32 }
 }
 
 /// Checked construction returning `.None` if `raw > 0x00FF_FFFF`.
+@inline(always)
 pub fn u24.check(raw: u32) -> Option<u24> {
     if raw <= 0x00FF_FFFFu32 { .Some(u24 { value: raw }) } else { .None }
 }
 
 /// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 0x00FF_FFFF`.
+@inline(always)
 pub fn u24.from_checked(raw: u32) -> u24 fails { MidiError } {
     if raw <= 0x00FF_FFFFu32 {
         u24 { value: raw }
@@ -237,11 +273,13 @@ pub fn u24.from_checked(raw: u32) -> u24 fails { MidiError } {
 }
 
 /// Unwrap the underlying `u32` value (`0..=16_777_215`).
+@inline(always)
 pub fn u24.as_int(v: u24) -> u32 {
     v.value
 }
 
 /// Unwrap the underlying `u32` value (`0..=16_777_215`).
+@inline(always)
 pub fn u24.as_u32(v: u24) -> u32 {
     v.value
 }
@@ -253,26 +291,31 @@ pub struct u28 {
 }
 
 /// Maximum value representable by `u28` (`268_435_455` / `0x0FFF_FFFF`).
+@inline(always)
 pub fn u28.max_value() -> u28 {
     u28 { value: 0x0FFF_FFFFu32 }
 }
 
 /// Lossily construct a `u28` by masking to the low 28 bits (`raw & 0x0FFF_FFFF`).
+@inline(always)
 pub fn u28.new(raw: u32) -> u28 {
     u28 { value: raw & 0x0FFF_FFFFu32 }
 }
 
 /// Lossily construct a `u28` by masking to the low 28 bits.
+@inline(always)
 pub fn u28.from_lossy(raw: u32) -> u28 {
     u28 { value: raw & 0x0FFF_FFFFu32 }
 }
 
 /// Checked construction returning `.None` if `raw > 0x0FFF_FFFF`.
+@inline(always)
 pub fn u28.check(raw: u32) -> Option<u28> {
     if raw <= 0x0FFF_FFFFu32 { .Some(u28 { value: raw }) } else { .None }
 }
 
 /// Validated construction failing with `MidiError.ValueOutOfRange` if `raw > 0x0FFF_FFFF`.
+@inline(always)
 pub fn u28.from_checked(raw: u32) -> u28 fails { MidiError } {
     if raw <= 0x0FFF_FFFFu32 {
         u28 { value: raw }
@@ -282,11 +325,13 @@ pub fn u28.from_checked(raw: u32) -> u28 fails { MidiError } {
 }
 
 /// Unwrap the underlying `u32` value (`0..=268_435_455`).
+@inline(always)
 pub fn u28.as_int(v: u28) -> u32 {
     v.value
 }
 
 /// Unwrap the underlying `u32` value (`0..=268_435_455`).
+@inline(always)
 pub fn u28.as_u32(v: u28) -> u32 {
     v.value
 }
@@ -303,6 +348,7 @@ pub struct VlqRead {
 }
 
 /// Compute the exact encoded byte length (`1..=4`) of a `u28` VLQ value.
+@inline(always)
 pub fn vlq_len(value: u28) -> u64 {
     let raw: u32 = value.value
     if raw < 0x80u32 {
@@ -318,27 +364,44 @@ pub fn vlq_len(value: u28) -> u64 {
 
 /// Decode an SMF 1.0 Variable Length Quantity (1..=4 bytes) starting at `at` with 0 heap allocations.
 /// Fails on EOF or if more than 4 continuation bytes are encountered.
+@inline
+@overflow(wrap)
 pub fn read_vlq(bytes: [u8], at: u64) -> VlqRead fails { MidiError } {
     let n: u64 = bytes.len()
     if at >= n {
         fail .UnexpectedEof { at }
     }
-    let acc: u32 = 0u32
-    let pos: u64 = at
-    for step in 0u64..4u64 {
-        let _ = step
-        if pos >= n {
-            fail .InvalidVlq { at }
-        }
-        let b: u8 = bytes[pos]
-        pos += 1u64
-        acc = (acc << 7u32) | (b & 0x7Fu8).to_u32()
-        if (b & 0x80u8) == 0u8 {
-            return VlqRead {
-                value: u28 { value: acc },
-                bytes_read: pos - at,
-            }
-        }
+    let b0: u8 = bytes[at]
+    if b0 < 0x80u8 {
+        return VlqRead { value: u28 { value: b0.to_u32() }, bytes_read: 1u64 }
+    }
+    let acc: u32 = (b0 & 0x7Fu8).to_u32()
+    let pos: u64 = at + 1u64
+    if pos >= n {
+        fail .InvalidVlq { at }
+    }
+    let b1: u8 = bytes[pos]
+    acc = (acc << 7u32) | (b1 & 0x7Fu8).to_u32()
+    if b1 < 0x80u8 {
+        return VlqRead { value: u28 { value: acc }, bytes_read: 2u64 }
+    }
+    pos = pos + 1u64
+    if pos >= n {
+        fail .InvalidVlq { at }
+    }
+    let b2: u8 = bytes[pos]
+    acc = (acc << 7u32) | (b2 & 0x7Fu8).to_u32()
+    if b2 < 0x80u8 {
+        return VlqRead { value: u28 { value: acc }, bytes_read: 3u64 }
+    }
+    pos = pos + 1u64
+    if pos >= n {
+        fail .InvalidVlq { at }
+    }
+    let b3: u8 = bytes[pos]
+    acc = (acc << 7u32) | (b3 & 0x7Fu8).to_u32()
+    if b3 < 0x80u8 {
+        return VlqRead { value: u28 { value: acc }, bytes_read: 4u64 }
     }
     fail .InvalidVlq { at }
 }
@@ -346,35 +409,43 @@ pub fn read_vlq(bytes: [u8], at: u64) -> VlqRead fails { MidiError } {
 /// Lenient VLQ decoder matching upstream `midly` non-strict behavior:
 /// accepts a 4-byte sequence even if the 4th byte has the continuation bit set,
 /// and accepts EOF mid-VLQ once at least one byte has been read.
+@inline
+@overflow(wrap)
 pub fn read_vlq_lenient(bytes: [u8], at: u64) -> VlqRead fails { MidiError } {
     let n: u64 = bytes.len()
     if at >= n {
         fail .UnexpectedEof { at }
     }
-    let acc: u32 = 0u32
-    let pos: u64 = at
-    for step in 0u64..4u64 {
-        let _ = step
-        if pos >= n {
-            return VlqRead {
-                value: u28 { value: acc },
-                bytes_read: pos - at,
-            }
-        }
-        let b: u8 = bytes[pos]
-        pos += 1u64
-        acc = (acc << 7u32) | (b & 0x7Fu8).to_u32()
-        if (b & 0x80u8) == 0u8 {
-            return VlqRead {
-                value: u28 { value: acc },
-                bytes_read: pos - at,
-            }
-        }
+    let b0: u8 = bytes[at]
+    if b0 < 0x80u8 {
+        return VlqRead { value: u28 { value: b0.to_u32() }, bytes_read: 1u64 }
     }
-    VlqRead {
-        value: u28 { value: acc },
-        bytes_read: pos - at,
+    let acc: u32 = (b0 & 0x7Fu8).to_u32()
+    let pos: u64 = at + 1u64
+    if pos >= n {
+        return VlqRead { value: u28 { value: acc }, bytes_read: 1u64 }
     }
+    let b1: u8 = bytes[pos]
+    acc = (acc << 7u32) | (b1 & 0x7Fu8).to_u32()
+    if b1 < 0x80u8 {
+        return VlqRead { value: u28 { value: acc }, bytes_read: 2u64 }
+    }
+    pos = pos + 1u64
+    if pos >= n {
+        return VlqRead { value: u28 { value: acc }, bytes_read: 2u64 }
+    }
+    let b2: u8 = bytes[pos]
+    acc = (acc << 7u32) | (b2 & 0x7Fu8).to_u32()
+    if b2 < 0x80u8 {
+        return VlqRead { value: u28 { value: acc }, bytes_read: 3u64 }
+    }
+    pos = pos + 1u64
+    if pos >= n {
+        return VlqRead { value: u28 { value: acc }, bytes_read: 3u64 }
+    }
+    let b3: u8 = bytes[pos]
+    acc = (acc << 7u32) | (b3 & 0x7Fu8).to_u32()
+    VlqRead { value: u28 { value: acc }, bytes_read: 4u64 }
 }
 
 /// Append a `u28` encoded as 1..=4 SMF VLQ bytes to `out`.
@@ -577,6 +648,7 @@ pub enum Format {
 }
 
 /// Decode a big-endian SMF format word (`0`, `1`, or `2`).
+@inline(always)
 pub fn Format.from_u16(raw: u16) -> Format fails { MidiError } {
     match raw {
         0u16 => .SingleTrack,
@@ -587,6 +659,7 @@ pub fn Format.from_u16(raw: u16) -> Format fails { MidiError } {
 }
 
 /// Encode an SMF format to its 16-bit wire value (`0`, `1`, or `2`).
+@inline(always)
 pub fn Format.to_u16(f: Format) -> u16 {
     match f {
         .SingleTrack => 0u16,
@@ -609,6 +682,7 @@ pub enum Fps {
 }
 
 /// Decode an integer FPS value (`24`, `25`, `29`, `30`).
+@inline(always)
 pub fn Fps.from_int(raw: u8) -> Option<Fps> {
     match raw {
         24u8 => .Some(.Fps24),
@@ -620,6 +694,7 @@ pub fn Fps.from_int(raw: u8) -> Option<Fps> {
 }
 
 /// Decode the 2-bit SMPTE offset FPS code (`0..=3`).
+@inline(always)
 pub fn Fps.from_code(code: u8) -> Option<Fps> {
     match code {
         0u8 => .Some(.Fps24),
@@ -631,6 +706,7 @@ pub fn Fps.from_code(code: u8) -> Option<Fps> {
 }
 
 /// Encode the 2-bit SMPTE offset FPS code (`0..=3`).
+@inline(always)
 pub fn Fps.as_code(f: Fps) -> u8 {
     match f {
         .Fps24 => 0u8,
@@ -641,6 +717,7 @@ pub fn Fps.as_code(f: Fps) -> u8 {
 }
 
 /// Integral approximate frames per second (`24`, `25`, `29`, `30`).
+@inline(always)
 pub fn Fps.as_int(f: Fps) -> u8 {
     match f {
         .Fps24 => 24u8,
@@ -792,18 +869,19 @@ pub struct PeekedHeader {
     pub is_rmid: bool,
 }
 
-priv fn tag_eq4(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
-    if at > bytes.len() || bytes.len() - at < 4u64 {
+@inline(always)
+priv fn tag_eq4_u32(bytes: [u8], at: u64, want: u32) -> bool {
+    let n: u64 = bytes.len()
+    if n < 4u64 || at > n - 4u64 {
         return false
     }
-    bytes[at] == a
-        && bytes[at + 1u64] == b
-        && bytes[at + 2u64] == c
-        && bytes[at + 3u64] == d
+    std.bytes.load_u32_be(bytes, at) == want
 }
 
 /// Zero-allocation helper to locate the `(start, end, is_rmid)` span of raw SMF bytes,
 /// transparently unwrapping `RIFF`/`RMID` containers when present.
+@inline
+@overflow(wrap)
 priv fn unwrap_smf_span(bytes: [u8]) -> (u64, u64, bool) fails { MidiError } {
     let total: u64 = bytes.len()
     if total == 0u64 {
@@ -812,32 +890,34 @@ priv fn unwrap_smf_span(bytes: [u8]) -> (u64, u64, bool) fails { MidiError } {
     if total < 4u64 {
         fail .NotMidi
     }
-    // Raw SMF: "MThd"
-    if tag_eq4(bytes, 0u64, 0x4Du8, 0x54u8, 0x68u8, 0x64u8) {
+    // Raw SMF: "MThd" (0x4D546864)
+    let magic: u32 = std.bytes.load_u32_be(bytes, 0u64)
+    if magic == 0x4D54_6864u32 {
         return (0u64, total, false)
     }
-    // RIFF/RMID container: "RIFF" <le32 size> "RMID" ... "data" <le32 size> <smf>
-    if !tag_eq4(bytes, 0u64, 0x52u8, 0x49u8, 0x46u8, 0x46u8) {
+    // RIFF/RMID container: "RIFF" (0x52494646) <le32 size> "RMID" (0x524D4944) ... "data" (0x64617461)
+    if magic != 0x5249_4646u32 {
         fail .NotMidi
     }
     if total < 12u64 {
         fail .InvalidRiff { at: 0u64 }
     }
     let riff_len: u64 = std.bytes.load_u32_le(bytes, 4u64).to_u64()
-    if !tag_eq4(bytes, 8u64, 0x52u8, 0x4Du8, 0x49u8, 0x44u8) {
+    if std.bytes.load_u32_be(bytes, 8u64) != 0x524D_4944u32 {
         fail .InvalidRiff { at: 8u64 }
     }
     let riff_end: u64 = if riff_len <= total - 8u64 { 8u64 + riff_len } else { total }
     let pos: u64 = 12u64
     while pos + 8u64 <= riff_end {
+        let sub_tag: u32 = std.bytes.load_u32_be(bytes, pos)
         let sub_len: u64 = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
         let data_start: u64 = pos + 8u64
         let avail: u64 = riff_end - data_start
         let data_len: u64 = if sub_len <= avail { sub_len } else { avail }
-        if tag_eq4(bytes, pos, 0x64u8, 0x61u8, 0x74u8, 0x61u8) {
+        if sub_tag == 0x6461_7461u32 {
             return (data_start, data_start + data_len, true)
         }
-        let pad: u64 = if (sub_len & 1u64) == 1u64 { 1u64 } else { 0u64 }
+        let pad: u64 = sub_len & 1u64
         if sub_len > avail || avail - sub_len < pad {
             break
         }
@@ -848,6 +928,8 @@ priv fn unwrap_smf_span(bytes: [u8]) -> (u64, u64, bool) fails { MidiError } {
 
 /// Zero-allocation SMF header inspector supporting raw `.mid` and `RIFF`/`RMID` containers.
 /// Verified under `@budget(max_heap_allocs: 0)`.
+@inline
+@overflow(wrap)
 pub fn peek_smf_header(bytes: [u8]) -> PeekedHeader fails { MidiError } {
     let span: (u64, u64, bool) = unwrap_smf_span(bytes)?
     let start: u64 = span.0
@@ -855,12 +937,12 @@ pub fn peek_smf_header(bytes: [u8]) -> PeekedHeader fails { MidiError } {
     let is_rmid: bool = span.2
 
     if end - start < 14u64 {
-        if end - start >= 4u64 && !tag_eq4(bytes, start, 0x4Du8, 0x54u8, 0x68u8, 0x64u8) {
+        if end - start >= 4u64 && !tag_eq4_u32(bytes, start, 0x4D54_6864u32) {
             fail .NotMidi
         }
         fail .UnexpectedEof { at: start }
     }
-    if !tag_eq4(bytes, start, 0x4Du8, 0x54u8, 0x68u8, 0x64u8) {
+    if !tag_eq4_u32(bytes, start, 0x4D54_6864u32) {
         fail .NotMidi
     }
     let chunk_len: u32 = std.bytes.load_u32_be(bytes, start + 4u64)
