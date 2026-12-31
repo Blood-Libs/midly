@@ -1,5 +1,9 @@
 # `midly`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/midly@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` parser, encoder, real-time MIDI 1.0 wire/stream engine, and timing toolkit for **Standard MIDI Files (SMF 0/1/2)**, **RIFF/RMID**, and **Live MIDI 1.0** — an independent Blood port inspired by [`kovaxis/midly`](https://github.com/kovaxis/midly) with an integrated **TempoMap**, **multi-track merger**, and **note extractor**.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std` only).
@@ -10,7 +14,7 @@ Pure Blood `v0.0.26` parser, encoder, real-time MIDI 1.0 wire/stream engine, and
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/midly@v0.1.0
+blood pkg add github:Blood-Libs/midly@v0.2.0
 ```
 
 ## Quick Examples
@@ -98,6 +102,27 @@ for n in notes {
 
 - **Owned payloads in `Smf`:** Because Blood views do not escape owned structs across collections, `SysEx`, `Escape`, and variable-length `MetaMessage` payloads store owned `Vec<u8>` rather than lifetime-borrowed slices (`&'a [u8]`). For zero-allocation scanning of headers and VLQs, use `peek_smf_header`, `validate_smf_header`, and `read_vlq`.
 - **No direct OS/filesystem I/O or multi-threaded `rayon` decoding:** By design (`caps: []`), file I/O and audio device transport live outside the pure core.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `midly` 0.5.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`18055642045504908402`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 80-midly Benchmark Workload (Standard MIDI File Format 1 Multi-Track Decode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.305 ms/call | 0.317 ms/call | **Blood 1.04× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1816 KiB | 2436 KiB | -25% |
+| **Native ELF binary** (stripped release) | 156.3 KiB | 308.2 KiB | -49% |
+| **Release build time** (cold) | 1.4s | 2.8s | 2.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.448 ms/call | 0.467 ms/call | **Blood 1.04× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 21.1 KiB / **7.5 KiB** | 29.5 KiB / 11.4 KiB | -34% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 14.9 KiB / **6.8 KiB** | 24.8 KiB / 11.2 KiB | -39% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0` (1.06s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.04× faster natively** (`0.305 ms` vs `0.317 ms`) and **Blood is 1.04× faster in WASM32** (-39% `Oz` gz), with `0 unsafe`, `caps: []`, -49% native ELF, and -25% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
