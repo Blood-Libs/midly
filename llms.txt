@@ -1,0 +1,27 @@
+# midly (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Standard MIDI File (SMF 0/1/2) & live MIDI wire parser, encoder, tempo map, and tick-to-microsecond engine
+
+- Version: v0.2.0
+- Package name: midly
+- Install: `blood pkg add github:Blood-Libs/midly@v0.2.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/midly
+- Docs: https://blood-libs.github.io/midly/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.305 ms vs Rust 0.317 ms (1.04x Rust/Blood)
+- WASM32: Blood 0.448 ms vs Rust 0.467 ms
+- Native ELF: Blood 156.3 KiB vs Rust 308.2 KiB (-49%)
+- Peak RSS: Blood 1816 KiB vs Rust 2436 KiB (-25%)
+
+## Modules (6 source files, 4796 LOC, 28 pub fn)
+- `error.blood` (77 LOC, 0 pub fn, 1 pub types)
+- `event.blood` (718 LOC, 0 pub fn, 4 pub types)
+- `live.blood` (483 LOC, 5 pub fn, 5 pub types)
+- `primitive.blood` (978 LOC, 12 pub fn, 14 pub types)
+- `smf.blood` (613 LOC, 6 pub fn, 1 pub types)
+- `timing.blood` (518 LOC, 5 pub fn, 4 pub types)
