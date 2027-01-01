@@ -25,3 +25,6 @@
 - `primitive.blood` (978 LOC, 12 pub fn, 14 pub types)
 - `smf.blood` (613 LOC, 6 pub fn, 1 pub types)
 - `timing.blood` (518 LOC, 5 pub fn, 4 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
